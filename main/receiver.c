@@ -330,6 +330,13 @@ static bool ring_pop(uint8_t *pkt) /* 消费者出队: 空则返回 false */
     return ok; /* 返回出队结果 */
 } /* 函数结束 */
 
+static void ring_reset(void) /* 清空环形缓冲 (会话切换时丢弃上一条流的积压) */
+{ /* 函数体开始 */
+    xSemaphoreTake(s_ring.lock, portMAX_DELAY); /* 加锁 */
+    s_ring.rd = s_ring.wr = s_ring.cnt = 0; /* 读写指针与已用字节清零 */
+    xSemaphoreGive(s_ring.lock); /* 解锁 */
+} /* 函数结束 */
+
 /* ============ 输出投递 ============ */
 static uint8_t s_silence[sizeof(uint32_t) + PAYLOAD_LEN];   /* 静音帧: [ts=0, 192B全零] */
 
@@ -372,6 +379,8 @@ static volatile int32_t  s_dbg_late_min;      /* 统计窗内 late 最小值 (�
 static volatile int32_t  s_dbg_late_max;      /* 统计窗内 late 最大值 (正=落后) */
 static volatile bool     s_dbg_use_wall;      /* 当前定时模式: true=绝对墙钟 / false=本地锚定 */
 static volatile int32_t  s_dbg_abs_off_ms;    /* 绝对模式下的纠偏偏移 (ms) */
+static volatile bool     s_resync_req;        /* 会话变化请求: i2s 任务收到后回到等水位状态 */
+static uint32_t          s_cur_ssrc = SSRC;   /* 当前流会话 SSRC (旧版 0x7C41 / v1.1 0x7C41xxxx) */
 static volatile uint32_t s_dbg_ring_pkts;
 static volatile uint32_t s_dbg_rx_ts;         /* 最近一个数据包的 RTP ts (诊断: 折算发端时刻) */
 static volatile uint32_t s_dbg_rx_pps;        /* 收包速率 (数据包/s, stat 任务每 5s 刷新) */
@@ -634,6 +643,21 @@ static void drain_pkts(void) /* 排水: 尽量按 seq 顺序从缓存交付可�
     } /* 循环结束 (无包可排) */
 } /* 函数结束 */
 
+/* 发端会话变化: 播放状态复位到开机等价态 (不动 NVS 配置 / 对时状态 / 累计统计) */
+static void stream_resync(uint32_t new_ssrc) /* new_ssrc: 新会话的完整 SSRC */
+{ /* 函数体开始 */
+    memset(s_cache, 0, FEC_CACHE_SZ * sizeof(pkt_cache_t)); /* 清包缓存 */
+    memset(s_fec_groups, 0, sizeof(s_fec_groups)); /* 清 FEC 组记录 */
+    ring_reset(); /* 清上一条流在 ring 中的积压 */
+    s_has_last    = false; /* 重新找播放起点 */
+    s_last_played = 0; /* 播放进度从头开始 */
+    s_last_ts     = 0; /* 时间轴从头开始 */
+    s_dbg_abs_off_ms = 0; /* 清除上一条流留下的墙钟纠偏残差 */
+    s_resync_req  = true; /* 通知 i2s 任务重新等水位并重新锚定 */
+    ESP_LOGW(TAG, "sender session changed: 0x%08X -> 0x%08X, playback state reset", /* 会话切换日志 */
+             (unsigned)s_cur_ssrc, (unsigned)new_ssrc); /* 旧/新会话 SSRC */
+} /* 函数结束 */
+
 /* ============ WiFi STA (5GHz) ============ */
 
 /* ---------- WS2812B 状态灯: 配网未连接蓝绿交替闪 / BLE已连接蓝色1Hz闪 / WiFi重连黄灯闪 / 配网完成常绿 ---------- */
@@ -831,10 +855,15 @@ static void network_task(void *arg) /* 网络接收任务: 收 RTP 数据包/FEC
             rtp_header_t *hdr = (rtp_header_t *)pkt; /* 将缓冲区强转为 RTP 头结构 */
             uint16_t seq  = ntohs(hdr->seq); /* 序号转主机序 */
             uint32_t ssrc = ntohl(hdr->ssrc); /* SSRC 转主机序 */
-            if (ssrc != SSRC) {               /* 过滤非本系统流 */
-                s_stats.bad_ssrc++; /* 非本系统流: 非法 SSRC 计数加一 */
+            /* 来源合法性: 兼容旧版 0x00007C41 与 v1.1 会话格式 0x7C41xxxx (高16位固定) */
+            if (!(ssrc == SSRC || (ssrc >> 16) == SSRC)) { /* 非本系统流 */
+                s_stats.bad_ssrc++; /* 非法 SSRC 计数加一 */
                 continue; /* 丢弃该包 */
             } /* 非法 SSRC 分支结束 */
+            if (ssrc != s_cur_ssrc) { /* 会话号变化 = 发端重启/新建会话 */
+                stream_resync(ssrc); /* 播放状态复位到开机等价态 (含清 ring/缓存/纠偏) */
+                s_cur_ssrc = ssrc; /* 记录新会话 SSRC (日志在 resync 内打印旧→新) */
+            } /* 会话切换分支结束 */
             int plen = len - (int)RTP_HDR_LEN; /* 载荷长度 */
             if (plen <= 0 || plen > BATCH_MAX_PAYLOAD || (plen % PAYLOAD_LEN) != 0) { /* 非整 1ms 帧的载荷: 丢弃 */
                 s_stats.rx_badlen++; /* 长度异常计数 (含 IP 分片重组失败) */
@@ -1251,6 +1280,18 @@ static void i2s_task(void *arg) /* I2S 播放任务: 从环形缓冲取包写 I2
             continue;
         }
         if (s_tone_req && !ble_provision_is_connected()) { s_tone_req = false; }
+
+        if (s_resync_req) { /* 发端会话变化: 回到"等水位 → 重新锚定"的开机等价态 */
+            s_resync_req = false; /* 清除请求 */
+            started   = false; /* 重新等起播水位 */
+            use_wall  = false; /* 起播时按新流 ts 重新判定定时模式 */
+            anchor_ts = 0; /* 清除旧锚定 */
+            anchor_us = 0; /* 清除旧锚定时刻 */
+            sync_wait_us = 0; /* 重新计对时等待 */
+            sync_timeout_logged = false; /* 允许重新告警一次 */
+            s_dbg_use_wall = false; /* stat 行同步显示 */
+            continue; /* 重新进入等水位分支 */
+        }
 
         if (!started) { /* 等水位 + 等对时 (方案 A §F1-③ / §F2-4) */
             if (ring_pkt_cnt() < TARGET_WMARK) { /* 水位不够 */
