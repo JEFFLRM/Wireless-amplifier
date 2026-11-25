@@ -114,14 +114,15 @@
 #define I2S_GPIO_DOUT      GPIO_NUM_5      /* DAC DIN   */
 
 /* ---------- FEC 缓存 / 环形缓冲参数 ---------- */
-#define FEC_CACHE_SZ   58                 /* 包缓存槽数, 必须覆盖 水位+FEC组+突发 (15+7+余量);
-                                            *  每槽 ~1.4KB (批量包 1344B), 58 槽约 79KB, 整体放 PSRAM */
-#define FEC_GROUP_REC  8                  /* 记录最近 FEC 组状态 (80ms 窗口) */
-#define RING_PKTS      58                /* 环形缓冲容量: 160 包 = 1120ms (7ms/包, 给丢包/突发留足余量) */
-#define TARGET_WMARK   7                 /* 起播水位 (帧数, 1帧=1ms): 20ms 抖动缓冲垫 */
-#define RING_HIGH_PKTS 48                 /* 积压上限 (帧): 水位 + 7 帧 (1 个批量包); 必须 >= 水位+7,
+/* 稳定优先配置: 实际延迟 ≈ ring 积压(14~28ms) + DMA 8ms ≈ 22~36ms */
+#define FEC_CACHE_SZ   64                 /* 包缓存槽数: 必须 >= 水位+FEC组+8 (14+8+8=30), 取 64 留足突发余量;
+                                            *  每槽 ~1.4KB (批量包 1344B), 64 槽约 84KB, 整体放 PSRAM */
+#define FEC_GROUP_REC  8                  /* 记录最近 FEC 组状态 (8 组 × 7 包 × 7ms ≈ 392ms 历史) */
+#define RING_PKTS      48                 /* 环形缓冲容量 (帧): 必须 > 上限+7 (=35), 取 48 留一个批量包余量 */
+#define TARGET_WMARK   14                 /* 起播水位 (帧): 2 个批量包, 低于 7 会在批量流下周期欠载 → 叭叭声 */
+#define RING_HIGH_PKTS 28                 /* 积压上限 (帧): 水位 + 14 (=2 个批量包); 必须 >= 水位+7,
                                            *  否则每来一个批量包就触发裁剪, 丢掉真实音频 → 轻微卡顿 */
-#define RING_TRIM_PKTS 7                 /* 裁剪回水位 (帧): 稳态 ring 积压 20 帧 = 20ms */
+#define RING_TRIM_PKTS 14                 /* 裁剪回水位 (帧): 与起播水位一致, 形成迟滞, 稳态积压 14~28ms */
 
 /* ---------- 定时播出参数 ---------- */
 /* 播放时钟: late_ms = (时钟 - ts) + DMA - PLAYOUT_LEAD
@@ -129,10 +130,11 @@
  * 关键: i2s 绝不主动等待 —— 写入 DMA 满时自然阻塞 ≈1ms, 本身就是 1 包/ms 的节拍器;
  * 之前在 i2s 里 vTaskDelay 等待会让消费端停摆 → ring 塞满 → drain 无法推进 →
  * 缓存被新包覆盖 → 每秒几十次 "gap too large" 跳包 (音频完全错乱). */
-#define PLAYOUT_LEAD_MS   57             /* 播放延迟基准 (ms): 与水位保持固定关系 (20×7+8), 只影响 late 零点, 不影响实际延迟 */
+#define PLAYOUT_LEAD_MS   72             /* 播放延迟零点 (ms): 只影响 late 判定, 不影响实际延迟.
+                                          *  需覆盖 传输6 + 最坏FEC等待49 + 上限28 + DMA8 - 门限25 ≈ 66, 取 72 留余量 */
 #define I2S_DMA_DEPTH_MS  8               /* DMA 深度 (4×96帧 = 384帧 = 8ms), 纠偏时补偿 */
 #define LATE_DROP_MS      25              /* 比播出时刻晚 >25ms 才丢该包 (水位正常时不丢) */
-#define DRAIN_FILL_MAX    16              /* 单次排水最多补多少个静音 (保证缺包后几 ms 内追上最新包) */
+#define DRAIN_FILL_MAX    7              /* 单次排水最多补 7 帧静音 (=1 个批量包), 保证缺包后几 ms 内追上最新包 */
 #define GAP_JUMP_PKTS     32              /* 落后最新包超过该值就跳时间轴, 不再补几十 ms 静音 */
 #define TS_SANE_MS        2000            /* ts 与本地墙钟偏差超过 2s 视为发送端 ts 非墙钟, 回退本地锚定 */
 #define SYNC_WAIT_MS      10000           /* 起播前最长等待对时 (方案 A §F1 超时兜底): 超时降级为按 seq 播放 */
@@ -475,11 +477,11 @@ static bool ts_looks_wall(uint32_t ts)
     return gap < TS_SANE_MS * 48 && gap > -TS_SANE_MS * 48;
 }
 
-static bool deliver_silence(uint32_t ts) /* 向环形缓冲推入 1ms 静音 (带合成 ts); 返回 false=ring 满 */
+static bool deliver_silence(uint32_t ts) /* 向环形缓冲推入 1ms 隐藏帧 (ts=0 标记, 载荷全零) */
 { /* 函数体开始 */
-    memcpy(s_silence, &ts, sizeof(uint32_t)); /* 静音包也带时间戳: 否则不推进时间轴,
-                                               * 补 N 个静音后真实包会被判"迟到 N ms"成片丢弃 → 卡顿/没声 */
-    if (!ring_push(s_silence)) return false; /* 静音包入队 (失败表示 ring 满, 调用方必须停止推进) */
+    const uint32_t marker = 0; /* ts=0 作为"隐藏帧"标记: i2s 侧据此用淡出隐藏代替裸静音 */
+    memcpy(s_silence, &marker, sizeof(marker)); /* 写入标记 (不改时间轴, 由 s_last_ts 单独推进) */
+    if (!ring_push(s_silence)) return false; /* 隐藏帧入队 (失败表示 ring 满, 调用方必须停止推进) */
     s_last_ts = ts; /* 时间轴前进 */
     return true; /* 入队成功 */
 } /* 函数结束 */
@@ -1223,6 +1225,59 @@ static void amp_play_once(void) /* 首次真实音频前调用: 让 ACM8815 进 
     } /* 成功分支结束 */
 } /* 函数结束 */
 
+/* ============ 欠载/缺包隐藏 (避免数字零硬切造成"叭"声) ============
+ * 只由 i2s 任务读写, 无并发; 隐藏帧以"最后一帧真实音频"为源逐毫秒衰减,
+ * 数据恢复后前 FADE_IN_FRAMES 帧做淡入, 消除 0→满幅的阶跃 */
+#define CONCEAL_FADE_IN_FRAMES 3      /* 恢复后淡入帧数 (3ms) */
+#define CONCEAL_TAIL_Q8        8      /* 衰减到该增益以下 (约 3%) 视为静音 */
+
+static uint8_t  s_last_pcm[PAYLOAD_LEN]; /* 最后一帧真实音频 (隐藏源) */
+static bool     s_have_last;             /* 是否已有可用的隐藏源 */
+static uint16_t s_conceal_gain_q8 = 256; /* 隐藏帧增益 (Q8) */
+static uint8_t  s_fade_in_left;          /* 剩余淡入帧数 */
+
+static void pcm_scale(uint8_t *dst, const uint8_t *src, uint32_t gain_q8) /* 32bit PCM 逐样本乘增益 */
+{ /* 函数体开始 */
+    for (int i = 0; i + 3 < PAYLOAD_LEN; i += 4) { /* 每 4 字节一个样本 (小端) */
+        int32_t v = (int32_t)((uint32_t)src[i] | ((uint32_t)src[i + 1] << 8) |
+                              ((uint32_t)src[i + 2] << 16) | ((uint32_t)src[i + 3] << 24));
+        v = (int32_t)(((int64_t)v * (int32_t)gain_q8) >> 8); /* 按 Q8 增益缩放 */
+        dst[i]     = (uint8_t)(v & 0xFF);
+        dst[i + 1] = (uint8_t)((v >> 8) & 0xFF);
+        dst[i + 2] = (uint8_t)((v >> 16) & 0xFF);
+        dst[i + 3] = (uint8_t)((v >> 24) & 0xFF);
+    } /* 样本循环结束 */
+} /* 函数结束 */
+
+static void play_real(const uint8_t *pcm) /* 播放真实音频帧: 必要时淡入, 并更新隐藏源 */
+{ /* 函数体开始 */
+    if (s_fade_in_left) { /* 隐藏/丢包/裁剪之后恢复: 前几帧淡入 */
+        uint32_t g = 256u - (uint32_t)s_fade_in_left * (256u / (CONCEAL_FADE_IN_FRAMES + 1));
+        uint8_t tmp[PAYLOAD_LEN];
+        pcm_scale(tmp, pcm, g); /* 3→64, 2→128, 1→192 (Q8) */
+        s_fade_in_left--;
+        i2s_write_lr(tmp, PAYLOAD_LEN);
+    } else {
+        i2s_write_lr(pcm, PAYLOAD_LEN);
+    }
+    memcpy(s_last_pcm, pcm, PAYLOAD_LEN); /* 更新隐藏源 */
+    s_have_last = true;
+    s_conceal_gain_q8 = 256; /* 复位隐藏衰减 */
+} /* 函数结束 */
+
+static void play_conceal(void) /* 播放隐藏帧: 重复最后一帧并逐毫秒衰减 */
+{ /* 函数体开始 */
+    uint8_t buf[PAYLOAD_LEN];
+    if (!s_have_last || s_conceal_gain_q8 < CONCEAL_TAIL_Q8) { /* 无源或已衰减完: 输出静音 */
+        memset(buf, 0, PAYLOAD_LEN);
+    } else {
+        pcm_scale(buf, s_last_pcm, s_conceal_gain_q8); /* 以上一帧为源缩放 */
+        s_conceal_gain_q8 = (uint16_t)((s_conceal_gain_q8 * 3u) / 4u); /* 每 ms 衰减 25% */
+    }
+    s_fade_in_left = CONCEAL_FADE_IN_FRAMES; /* 下次真实帧恢复时淡入 */
+    i2s_write_lr(buf, PAYLOAD_LEN);
+} /* 函数结束 */
+
 /* ============ I2S 任务: ring -> DAC ============ */
 static void i2s_task(void *arg) /* I2S 播放任务: 从环形缓冲取包写 I2S 输出, 基于 sender RTP ts 绝对墙钟定时 */
 { /* 任务入口 */
@@ -1319,7 +1374,8 @@ static void i2s_task(void *arg) /* I2S 播放任务: 从环形缓冲取包写 I2
             use_wall  = ts_looks_wall(anchor_ts); /* 起播判定: 已对时且 ts 与墙钟一致才用绝对定时 */
             started   = true;
             s_dbg_use_wall = use_wall; /* 供 stat 行打印当前定时模式 */
-            i2s_write_lr(payload, PAYLOAD_LEN); /* 首包立即播, DMA 管线从此跑起来 */
+            s_fade_in_left = 0; /* 新流起播: 直接满幅 */
+            play_real(payload); /* 首包立即播并登记隐藏源, DMA 管线从此跑起来 */
             amp_play_once();
             ESP_LOGI(TAG, "playback start: first_ts=%lu mode=%s (DMA=%dms, lead=%dms, off=%ldms)", /* 日志: 起播模式与时间基准差 */
                      (unsigned long)anchor_ts, use_wall ? "wall-clock" : "local-anchor", /* 首包 ts / 定时模式 */
@@ -1338,19 +1394,20 @@ static void i2s_task(void *arg) /* I2S 播放任务: 从环形缓冲取包写 I2
                     if (!ring_pop(out)) break; /* 队列已空则停止 */
                     s_stats.missed++; /* 计入缺包 (这些包不会被播出) */
                 }
+                s_fade_in_left = CONCEAL_FADE_IN_FRAMES; /* 时间轴跳变: 下一帧淡入 */
             }
         }
 
         if (!ring_pop(out)) { /* ring 空 → 欠载 */
             s_stats.underrun++;
-            i2s_write_lr(s_silence + sizeof(uint32_t), PAYLOAD_LEN); /* 写静音保持节拍(阻塞) */
+            play_conceal(); /* 用上一帧淡出隐藏, 避免全零硬切产生"叭"声 */
             continue;
         }
 
         uint32_t ts = *(uint32_t *)out; /* sender 的 RTP ts (48kHz 时钟) */
 
-        if (ts == 0) { /* ts=0 的填充包 (非 drain 补的静音) → 直接播, 不参与定时 */
-            i2s_write_lr(payload, PAYLOAD_LEN);
+        if (ts == 0) { /* ts=0: drain 补的隐藏帧 (或发端填充包) → 淡出隐藏, 不参与定时 */
+            play_conceal();
             continue;
         }
 
@@ -1394,6 +1451,7 @@ static void i2s_task(void *arg) /* I2S 播放任务: 从环形缓冲取包写 I2
         if (late_ms > LATE_DROP_MS) { /* 落后超过缓冲垫: 丢掉这个包, 不能把延迟永久推后 */
             s_stats.missed++;
             s_stats.late_drop++; /* 统计: 因时间戳落后被丢弃的帧 */
+            s_fade_in_left = CONCEAL_FADE_IN_FRAMES; /* 丢帧后恢复: 淡入避免咔哒 */
             /* 限速告警 (每 500ms 最多一条): 明确指出"收到包但时间不一致被丢", 用于区分无声原因 */
             static int64_t s_last_late_log_us;
             int64_t now_us = esp_timer_get_time();
@@ -1423,9 +1481,10 @@ static void i2s_task(void *arg) /* I2S 播放任务: 从环形缓冲取包写 I2
                             anchor_us = esp_timer_get_time();
                         }
                     }
-                    i2s_write_lr(payload, PAYLOAD_LEN); /* 播最新包, 立即恢复输出 */
+                    s_fade_in_left = CONCEAL_FADE_IN_FRAMES; /* 时间轴跳变: 恢复时淡入 */
+                    play_real(payload); /* 播最新包, 立即恢复输出 (带淡入) */
                 } else {
-                    i2s_write_lr(s_silence + sizeof(uint32_t), PAYLOAD_LEN);
+                    play_conceal(); /* 队列已空: 淡出隐藏, 不用裸静音 */
                 }
             }
             continue;
@@ -1437,8 +1496,8 @@ static void i2s_task(void *arg) /* I2S 播放任务: 从环形缓冲取包写 I2
         /* 注: 缺口静音由 drain_pkts() 在入队时统一补齐(且不会把延迟推后),
          * 这里不再按 ts 差二次补静音, 否则大跳包后会重复补几十 ms, 延迟累积. */
 
-        /* 正常: 播当前包 (阻塞 ≈1ms, 天然 yield) */
-        i2s_write_lr(payload, PAYLOAD_LEN);
+        /* 正常: 播当前包 (阻塞 ≈1ms, 天然 yield; 必要时淡入) */
+        play_real(payload);
     } /* 播放循环结束 */
 #endif /* TEST_TONE_EN 分支结束 */
 } /* 函数结束 */
@@ -1801,7 +1860,7 @@ void app_main(void) /* 程序入口: 加载配置, 无配置则进 BLE 配网, �
     s_cache = heap_caps_calloc(FEC_CACHE_SZ, sizeof(pkt_cache_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     assert(s_cache);
 
-    /* 环形缓冲: RING_PKTS 包容量, 目标水位 TARGET_WMARK 包 */
+    /* 环形缓冲: RING_PKTS 帧容量 (1 帧 = 1ms), 起播水位 TARGET_WMARK 帧 */
     ring_init(RING_PKTS * s_pkt_bytes, s_pkt_bytes); /* 初始化环形缓冲 (容量 RING_PKTS 包) */
 
     /* ESP32-C5 单核: 所有任务固定 Core 0; 优先级分配 i2s(5) > net(4) > stat(1) */
