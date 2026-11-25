@@ -15,7 +15,7 @@
  *     发送端 FEC 包 seq = 本组首包 seq - 1 (即 FEC 包 seq=F 保护 [F+1, F+N], uint16 回绕)
  *   - SSRC = 0x7C41; 声道序号 slot0..7 = L/R/C/LFE/SL/SR/SBL/SBR
  *   - 发现广播: 拿到 IP 后向本网段广播地址的 UDP 6000 端口发送 21 字节,
- *     周期自适应: 未收到音频流时每 5s 一次, 收到音频流后每 20s 一次:
+ *     固定每 5s 一次:
  *     RTP 头(pt=98, seq 递增, ts=开机毫秒) + id(1B, 配网下发的设备编号 0~255)
  *     + slot_bit(1B, 声道按 bit: 1<<slot) + flags(1B: bit0=tx_enable 1=正常发送/0=停止,
  *     bit1=caps 1=支持批量流 PT100/101) + 本机IPv4(4B 网络序)
@@ -136,6 +136,8 @@
 #define LATE_DROP_MS      25              /* 比播出时刻晚 >25ms 才丢该包 (水位正常时不丢) */
 #define DRAIN_FILL_MAX    7              /* 单次排水最多补 7 帧静音 (=1 个批量包), 保证缺包后几 ms 内追上最新包 */
 #define GAP_JUMP_PKTS     32              /* 落后最新包超过该值就跳时间轴, 不再补几十 ms 静音 */
+#define GAP_BRIDGE_MARGIN 2               /* 缺口桥接余量 (帧): ring 剩余 <= 整包帧数 + 该值 就先补隐藏帧,
+                                           *  不再干等尾随 FEC 包 (FEC 组窗口 7 x B ms 远大于 ring 深度 14ms) */
 #define TS_SANE_MS        2000            /* ts 与本地墙钟偏差超过 2s 视为发送端 ts 非墙钟, 回退本地锚定 */
 #define SYNC_WAIT_MS      10000           /* 起播前最长等待对时 (方案 A §F1 超时兜底): 超时降级为按 seq 播放 */
 #define NTP_SYNC_INTERVAL_MS 20000        /* NTP 刷新周期 20s (RFC4330 下限 15s); 压小多箱间晶振漂移 */
@@ -183,9 +185,6 @@ static struct { /* 统计结构体: 网络/I2S 运行计数 */
     uint32_t late_jump;    /* 时基跳变重锚次数 (late < -500ms: 发端重启/换曲/ts 基准突变) */
     uint32_t late_fix;     /* 严重滞后强制重建时基次数 (late > 250ms: 时基长期不一致) */
 } s_stats; /* 全局统计实例 */
-
-/* 最近一次收到音频数据包的时刻 (微秒); 0=从未收到。发现任务据此动态调整广播周期 */
-static volatile int64_t s_last_rx_us = 0;
 
 /* ============ FEC 恢复缓存 ============ */
 typedef struct { /* FEC 缓存槽: 按 seq 散列缓存最近收到的数据包 */
@@ -641,6 +640,20 @@ static void drain_pkts(void) /* 排水: 尽量按 seq 顺序从缓存交付可�
             } /* 落后过多分支结束 */
         } /* 有效最新包判断结束 */
 
+        /* 缺口还在等尾随 FEC 包, 但 ring 即将见底: 先用隐藏帧桥接该缺口, 避免消费端被抽空 (欠载).
+         * 原因: 批量流 FEC 组 = 7 x B ms (最坏 49ms) 远大于 ring 深度 (14ms), FEC 包到达前
+         * 这一段缺口会一直阻塞排水 → ring 抽空 → 每秒几十次欠载.
+         * 桥接 1 帧 = 推后 1 帧时间轴 (= frames ms), 与正常播放节奏一致, 不增加延迟;
+         * 只是把"已无法及时听到"的缺口提前用隐藏帧填掉, 后续真实包仍按原节奏播出. */
+        if (ring_pkt_cnt() <= (uint32_t)(frames + GAP_BRIDGE_MARGIN)) { /* ring 只剩一个整包余量 */
+            if (sil++ >= DRAIN_FILL_MAX) break; /* 单次排水上限 */
+            if (!deliver_silence_n(frames)) break; /* ring 满则停 */
+            s_last_played = next; /* 隐藏帧同样推进播放进度 */
+            s_stats.missed += (uint32_t)frames; /* 缺包计数 (按 ms 计, 这批帧已被隐藏帧替代) */
+            if (s_batch_b > 1) s_stats.missed_batch += (uint32_t)frames; /* 批量流单独统计 */
+            continue; /* 继续排水, 把后面已在缓存里的真实帧尽快补进来 */
+        } /* 桥接分支结束 */
+
         break;   /* 等待后续数据包 / FEC 包 */
     } /* 循环结束 (无包可排) */
 } /* 函数结束 */
@@ -888,7 +901,6 @@ static void network_task(void *arg) /* 网络接收任务: 收 RTP 数据包/FEC
                 if (hdr->pt == RTP_PT && b != 1) { s_stats.rx_badlen++; continue; } /* pt=96 必须是 192B */
                 s_batch_b = b; /* 学习当前流每包毫秒数 (缺包补静音/恢复窗口据此计算) */
                 if (hdr->pt == RTP_PT) s_stats.rx_data++; else s_stats.rx_batch++; /* 分别计数 96/100 */
-                s_last_rx_us = esp_timer_get_time(); /* 记录最近收流时刻 (发现广播按有无音频流调周期) */
                 if (cache_get(seq)) { /* 重复包检测: 该 seq 已在缓存中 */
                     s_stats.seq_dup++; /* 重复包计数加一 */
                     continue; /* 丢弃重复包 */
@@ -1031,15 +1043,20 @@ void receiver_stats_get(receiver_stats_t *st) /* 填充当前运行状态 */
     st->underrun      = s_stats.underrun; /* 欠载次数 */
     st->late_drop     = s_stats.late_drop; /* 迟到丢帧 */
     st->use_wall      = s_dbg_use_wall;  /* 定时模式 */
+    { /* WiFi 信号强度 (与 stat 日志同源) */
+        wifi_ap_record_t ap; /* AP 信息 */
+        memset(&ap, 0, sizeof(ap)); /* 清零: 未关联时字段无意义 */
+        st->wifi_up = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK); /* 是否已关联 */
+        st->rssi    = st->wifi_up ? ap.rssi : 0; /* 信号强度 dBm */
+        st->channel = st->wifi_up ? (uint32_t)ap.primary : 0; /* 当前信道 */
+    }
 } /* 函数结束 */
 
 /* ============ 发现广播: WiFi 就绪后周期性 UDP 广播 本机声道+IP, 供 PC 发送端建立单播 ============ */
 #define DISC_PT          98   /* 发现包 PT (区别于 96=数据 / 97=FEC) */
 #define DISC_PORT        6000 /* 发现包目标端口 (PC 发送端监听此端口, 与音频端口 5004 分离) */
 #define DISC_WAIT_IP_MS  1000 /* 尚未拿到 IP 时的轮询间隔 (尽快响应 WiFi 上线) */
-#define DISC_IDLE_MS     5000 /* 无音频流: 每 5s 广播一次 (催促发送端尽快发现本机) */
-#define DISC_ACTIVE_MS   20000 /* 有音频流: 每 20s 广播一次 (流已在传, 降低广播开销) */
-#define DISC_ACTIVE_HOLD_MS 3000 /* 最近 3s 内收到过音频数据包即视为"有流" */
+#define DISC_PERIOD_MS   5000 /* 发现包发送周期: 固定每 5s 广播一次 (有无音频流均同周期) */
 #define DISC_BURST_N     3    /* IP 变化/首次上线时连发次数 (加速发送端发现) */
 #define DISC_BURST_GAP_MS 200 /* 连发包间隔 */
 #define DISC_CAPS_BATCH  0x02 /* 发现包 [14] bit1: caps=1 声明支持批量流 PT100/101 (v1.3) */
@@ -1103,7 +1120,7 @@ static void disc_send(int sock, const struct sockaddr_in *dst, /* 已建 socket 
     sendto(sock, pkt, sizeof(pkt), 0, (const struct sockaddr *)dst, sizeof(*dst)); /* 广播发送 */
 } /* 函数结束 */
 
-static void discovery_task(void *arg) /* 发现广播任务: 每 5s/20s 广播一次本机 ID+声道+IP */
+static void discovery_task(void *arg) /* 发现广播任务: 每 5s 广播一次本机 ID+声道+IP */
 { /* 任务入口 */
     (void)arg; /* 忽略入参 */
 
@@ -1127,7 +1144,6 @@ static void discovery_task(void *arg) /* 发现广播任务: 每 5s/20s 广播�
 
     uint32_t last_ip = 0; /* 上次广播时的本机 IP (检测 IP 变化触发连发) */
     uint16_t seq = 0; /* 发现包序号 (递增, 供发送端判断新鲜度) */
-    int last_period_ms = 0; /* 上次使用的广播周期 (0=未定), 仅在周期变化时打日志 */
 
     while (1) { /* 主循环 */
         esp_netif_ip_info_t ipi = { 0 }; /* IP 信息 */
@@ -1160,17 +1176,7 @@ static void discovery_task(void *arg) /* 发现广播任务: 每 5s/20s 广播�
                      DISC_PORT); /* 目标端口 */
         } /* 日志分支结束 */
 
-        /* 周期自适应: 最近 DISC_ACTIVE_HOLD_MS 内收到过音频数据包 -> 20s; 否则(无流/流中断) -> 5s */
-        bool active = (s_last_rx_us != 0) && /* 曾经收到过音频包 */
-                      (esp_timer_get_time() - s_last_rx_us < (int64_t)DISC_ACTIVE_HOLD_MS * 1000); /* 且在保持窗口内 */
-        int period_ms = active ? DISC_ACTIVE_MS : DISC_IDLE_MS; /* 有流 20s / 无流 5s */
-        if (period_ms != last_period_ms) { /* 周期变化时打一次日志, 便于现场验证 */
-            last_period_ms = period_ms; /* 记录新周期 */
-            ESP_LOGI(TAG, "discovery interval -> %d ms (%s audio stream)", period_ms, /* 日志: 当前周期与依据 */
-                     active ? "receiving" : "no"); /* 有流 / 无流 */
-        } /* 日志分支结束 */
-
-        vTaskDelay(pdMS_TO_TICKS(period_ms)); /* 按当前周期等待下一轮广播 */
+        vTaskDelay(pdMS_TO_TICKS(DISC_PERIOD_MS)); /* 按固定 5s 周期等待下一轮广播 */
     } /* 主循环结束 */
 } /* 函数结束 */
 

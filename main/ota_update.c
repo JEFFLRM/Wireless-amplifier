@@ -71,6 +71,7 @@ static const char OTA_HTML[] =
 "<h3>运行状态 <span>每秒自动刷新</span></h3>"
 "<div class=\"stats\">"
 "<div class=\"card\"><div class=\"k\">时钟同步</div><div class=\"v\" id=\"s_sync\">--</div><div class=\"s\" id=\"s_sync_s\"></div></div>"
+"<div class=\"card\"><div class=\"k\">WiFi 信号</div><div class=\"v\" id=\"s_rssi\">--</div><div class=\"s\" id=\"s_rssi_s\"></div></div>"
 "<div class=\"card\"><div class=\"k\">收包速率</div><div class=\"v\" id=\"s_pps\">--</div><div class=\"s\" id=\"s_pps_s\"></div></div>"
 "<div class=\"card\"><div class=\"k\">累计收包</div><div class=\"v\" id=\"s_total\">--</div><div class=\"s\" id=\"s_total_s\"></div></div>"
 "<div class=\"card\"><div class=\"k\">FEC 恢复量</div><div class=\"v\" id=\"s_rec\">--</div><div class=\"s\" id=\"s_rec_s\"></div></div>"
@@ -126,6 +127,10 @@ static const char OTA_HTML[] =
 "var r=await fetch('/stat');var j=await r.json();"
 "setv('s_sync',j.synced?'已同步':'未同步',j.synced?'ok':'bad');"
 "el('s_sync_s').textContent=j.sntp+' · 钟差 '+j.ntp_off+'ms · 对时 '+j.syncs+' 次';"
+"if(j.wifi){"
+"setv('s_rssi',j.rssi+' dBm');"
+"el('s_rssi_s').textContent='信道 '+j.ch;"
+"}else{setv('s_rssi','未连接','bad');el('s_rssi_s').textContent='WiFi 未关联 AP';}"
 "setv('s_pps',j.pps+' 包/s');"
 "el('s_pps_s').textContent=(j.mode==='wall'?'墙钟模式':'本地锚定模式');"
 "setv('s_total',j.rx_total);"
@@ -158,20 +163,21 @@ static esp_err_t stat_get_handler(httpd_req_t *req)
 {
     receiver_stats_t st; /* 运行状态快照 */
     receiver_stats_get(&st); /* receiver.c 填充 */
-    char resp[512]; /* JSON 缓冲 */
+    char resp[640]; /* JSON 缓冲 */
     snprintf(resp, sizeof(resp),
              "{\"synced\":%d,\"sntp\":\"%s\",\"ntp_off\":%ld,\"syncs\":%lu,"
              "\"pps\":%lu,\"rx_total\":%lu,\"rx_fec\":%lu,\"recovered\":%lu,"
              "\"late\":%ld,\"late_min\":%ld,\"late_max\":%ld,\"jitter\":%ld,"
              "\"buffer\":%lu,\"silence\":%lu,\"underrun\":%lu,\"late_drop\":%lu,"
-             "\"mode\":\"%s\"}",
+             "\"wifi\":%d,\"rssi\":%ld,\"ch\":%lu,\"mode\":\"%s\"}",
              st.synced ? 1 : 0, st.sntp, (long)st.ntp_offset_ms,
              (unsigned long)st.ntp_sync_cnt, (unsigned long)st.rx_pps,
              (unsigned long)st.rx_total, (unsigned long)st.rx_fec,
              (unsigned long)st.recovered, (long)st.late_ms, (long)st.late_min,
              (long)st.late_max, (long)st.jitter_ms, (unsigned long)st.buffer_ms,
              (unsigned long)st.silence_ms, (unsigned long)st.underrun,
-             (unsigned long)st.late_drop, st.use_wall ? "wall" : "anchor");
+             (unsigned long)st.late_drop, st.wifi_up ? 1 : 0, (long)st.rssi,
+             (unsigned long)st.channel, st.use_wall ? "wall" : "anchor");
     httpd_resp_set_type(req, "application/json; charset=utf-8"); /* JSON 类型 */
     return httpd_resp_sendstr(req, resp); /* 返回 */
 }

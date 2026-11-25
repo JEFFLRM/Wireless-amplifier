@@ -41,6 +41,9 @@ typedef struct {
     uint32_t underrun;        /* 欠载次数 */
     uint32_t late_drop;       /* 因迟到丢弃帧数 */
     bool     use_wall;        /* true=墙钟模式 / false=本地锚定 */
+    bool     wifi_up;         /* WiFi 是否已关联 AP */
+    int32_t  rssi;            /* 信号强度 (dBm, 未关联时为 0) */
+    uint32_t channel;         /* 当前信道 (未关联时为 0) */
 } receiver_stats_t;
 
 /** 读取运行状态快照 */
