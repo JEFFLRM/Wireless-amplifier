@@ -66,9 +66,15 @@ static const char OTA_HTML[] =
 ".card .s{font-size:11px;color:#999;margin-top:3px;line-height:1.4}"
 ".ok{color:#0a7!important}.bad{color:#c00!important}"
 "h3 span{font-size:13px;color:#888;font-weight:normal}"
+"h3 button{font-size:12px;padding:5px 12px;font-weight:normal}"
+"h3 .btns{float:right;margin-top:-6px}"
+"h3 .btns button+button{margin-left:8px}"
+"#rbt{background:#c33}"
 "</style></head><body>"
 "<h2>7CH 接收端固件升级 <span>WiFi OTA · 分块上传</span></h2>"
-"<h3>运行状态 <span>每秒自动刷新</span></h3>"
+"<h3>运行状态 <span>每秒自动刷新</span><span class=\"btns\">"
+"<button id=\"rst\" onclick=\"resetCnt()\">计数复位</button>"
+"<button id=\"rbt\" onclick=\"rebootDev()\">重启</button></span></h3>"
 "<div class=\"stats\">"
 "<div class=\"card\"><div class=\"k\">时钟同步</div><div class=\"v\" id=\"s_sync\">--</div><div class=\"s\" id=\"s_sync_s\"></div></div>"
 "<div class=\"card\"><div class=\"k\">WiFi 信号</div><div class=\"v\" id=\"s_rssi\">--</div><div class=\"s\" id=\"s_rssi_s\"></div></div>"
@@ -149,6 +155,17 @@ static const char OTA_HTML[] =
 "}catch(e){}"
 "}"
 "pollStat();setInterval(pollStat,1000);"
+"async function resetCnt(){"
+"var b=el('rst');if(b.disabled)return;b.disabled=true;"
+"try{await fetch('/stat/reset',{method:'POST'});await pollStat();}catch(e){}"
+"b.disabled=false;"
+"}"
+"async function rebootDev(){"
+"if(!confirm('确定重启设备?'))return;"
+"var b=el('rbt');b.disabled=true;b.textContent='重启中...';"
+"try{await fetch('/reboot',{method:'POST'});}catch(e){}"
+"el('log').textContent='设备正在重启, 约 2 秒后重新打开本页面。';"
+"}"
 "</script></body></html>";
 
 /* GET / : 返回上传页面 */
@@ -163,12 +180,14 @@ static esp_err_t stat_get_handler(httpd_req_t *req)
 {
     receiver_stats_t st; /* 运行状态快照 */
     receiver_stats_get(&st); /* receiver.c 填充 */
-    char resp[640]; /* JSON 缓冲 */
+    char resp[800]; /* JSON 缓冲 */
     snprintf(resp, sizeof(resp),
              "{\"synced\":%d,\"sntp\":\"%s\",\"ntp_off\":%ld,\"syncs\":%lu,"
              "\"pps\":%lu,\"rx_total\":%lu,\"rx_fec\":%lu,\"recovered\":%lu,"
              "\"late\":%ld,\"late_min\":%ld,\"late_max\":%ld,\"jitter\":%ld,"
              "\"buffer\":%lu,\"silence\":%lu,\"underrun\":%lu,\"late_drop\":%lu,"
+             "\"trimmed\":%lu,\"dropped\":%lu,\"fec_bad\":%lu,"
+             "\"gap_max\":%lu,\"gap_gt15\":%lu,"
              "\"wifi\":%d,\"rssi\":%ld,\"ch\":%lu,\"mode\":\"%s\"}",
              st.synced ? 1 : 0, st.sntp, (long)st.ntp_offset_ms,
              (unsigned long)st.ntp_sync_cnt, (unsigned long)st.rx_pps,
@@ -176,10 +195,39 @@ static esp_err_t stat_get_handler(httpd_req_t *req)
              (unsigned long)st.recovered, (long)st.late_ms, (long)st.late_min,
              (long)st.late_max, (long)st.jitter_ms, (unsigned long)st.buffer_ms,
              (unsigned long)st.silence_ms, (unsigned long)st.underrun,
-             (unsigned long)st.late_drop, st.wifi_up ? 1 : 0, (long)st.rssi,
+             (unsigned long)st.late_drop,
+             (unsigned long)st.trimmed, (unsigned long)st.dropped,
+             (unsigned long)st.fec_bad, (unsigned long)st.gap_max_ms,
+             (unsigned long)st.gap_gt15,
+             st.wifi_up ? 1 : 0, (long)st.rssi,
              (unsigned long)st.channel, st.use_wall ? "wall" : "anchor");
     httpd_resp_set_type(req, "application/json; charset=utf-8"); /* JSON 类型 */
     return httpd_resp_sendstr(req, resp); /* 返回 */
+}
+
+/* POST /stat/reset : 清零运行状态计数 (网页"计数复位"按钮) */
+static esp_err_t stat_reset_handler(httpd_req_t *req)
+{
+    receiver_stats_reset(); /* receiver.c: 计数与抖动/late 窗口清零, 播放不受影响 */
+    ESP_LOGI(TAG, "stats reset by web UI"); /* 日志: 便于现场确认按键生效 */
+    httpd_resp_set_type(req, "application/json; charset=utf-8"); /* JSON 类型 */
+    return httpd_resp_sendstr(req, "{\"ok\":1}"); /* 返回成功 */
+}
+
+/* POST /reboot : 手动重启设备 (网页"重启"按钮) */
+static esp_err_t reboot_handler(httpd_req_t *req)
+{
+    if (s_ota_active) { /* 升级会话进行中: 拒绝, 写 flash 中途重启会留下坏镜像 */
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "OTA in progress, reboot refused"); /* 400 */
+        return ESP_FAIL; /* 返回失败 */
+    } /* 升级中分支结束 */
+
+    ESP_LOGW(TAG, "reboot requested by web UI"); /* 日志: 便于现场确认按键生效 */
+    httpd_resp_set_type(req, "text/plain; charset=utf-8"); /* 纯文本 */
+    httpd_resp_sendstr(req, "ok: rebooting..."); /* 先回响应让页面提示 */
+    vTaskDelay(pdMS_TO_TICKS(OTA_REBOOT_DELAY_MS)); /* 等响应发完 */
+    esp_restart(); /* 重启 */
+    return ESP_OK; /* 不会到达 */
 }
 
 /* 读取请求头数值 (无则返回 def) */
@@ -304,7 +352,9 @@ esp_err_t ota_update_start(void)
     cfg.server_port      = OTA_HTTP_PORT; /* 监听 8080 */
     cfg.ctrl_port        = OTA_HTTP_PORT + 1; /* 控制端口错开, 避免冲突 */
     cfg.stack_size       = 8192; /* 服务器任务栈 (分块上传处理用) */
-    cfg.max_uri_handlers = 5; /* 5 个路由: /, /stat, /ota_chunk, /ota_done, /ota_abort */
+    cfg.max_uri_handlers = 8; /* 8 个路由: /, /stat, /stat/reset, /reboot, /ota_chunk, /ota_done, /ota_abort
+                               * 注意必须 >= 实际注册数: 超出会被静默丢弃注册 (返回 404), 早期取 5 时
+                               * /ota_done、/ota_abort 注册失败, 导致上传完无法收尾 */
     cfg.lru_purge_enable = true; /* 连接数满时清理最久未用 */
     cfg.recv_wait_timeout = 20; /* 单块接收超时 20s */
     cfg.send_wait_timeout = 20; /* 发送超时 20s */
@@ -319,11 +369,15 @@ esp_err_t ota_update_start(void)
 
     static const httpd_uri_t uri_root  = { .uri = "/", .method = HTTP_GET, .handler = root_get_handler }; /* 首页 */
     static const httpd_uri_t uri_stat  = { .uri = "/stat", .method = HTTP_GET, .handler = stat_get_handler }; /* 运行状态 */
+    static const httpd_uri_t uri_rst   = { .uri = "/stat/reset", .method = HTTP_POST, .handler = stat_reset_handler }; /* 计数复位 */
+    static const httpd_uri_t uri_reboot = { .uri = "/reboot", .method = HTTP_POST, .handler = reboot_handler }; /* 手动重启 */
     static const httpd_uri_t uri_chunk = { .uri = "/ota_chunk", .method = HTTP_POST, .handler = ota_chunk_handler }; /* 分块写入 */
     static const httpd_uri_t uri_done  = { .uri = "/ota_done", .method = HTTP_POST, .handler = ota_done_handler }; /* 完成校验 */
     static const httpd_uri_t uri_abort = { .uri = "/ota_abort", .method = HTTP_POST, .handler = ota_abort_handler }; /* 放弃 */
     httpd_register_uri_handler(s_server, &uri_root); /* 注册首页 */
     httpd_register_uri_handler(s_server, &uri_stat); /* 注册运行状态 */
+    httpd_register_uri_handler(s_server, &uri_rst);  /* 注册计数复位 */
+    httpd_register_uri_handler(s_server, &uri_reboot); /* 注册手动重启 */
     httpd_register_uri_handler(s_server, &uri_chunk); /* 注册分块 */
     httpd_register_uri_handler(s_server, &uri_done); /* 注册完成 */
     httpd_register_uri_handler(s_server, &uri_abort); /* 注册放弃 */

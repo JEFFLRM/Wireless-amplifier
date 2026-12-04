@@ -40,6 +40,11 @@ typedef struct {
     uint32_t silence_ms;      /* 累计补静音 (ms) */
     uint32_t underrun;        /* 欠载次数 */
     uint32_t late_drop;       /* 因迟到丢弃帧数 */
+    uint32_t trimmed;         /* 积压过深被回收(丢弃)的帧数 */
+    uint32_t dropped;         /* ring 满入队失败的包数 */
+    uint32_t fec_bad;         /* 无法恢复的 FEC 组数 */
+    uint32_t gap_max_ms;      /* 统计窗内最大相邻包到达间隔 (ms) */
+    uint32_t gap_gt15;        /* 统计窗内 >15ms 到达间隔次数 */
     bool     use_wall;        /* true=墙钟模式 / false=本地锚定 */
     bool     wifi_up;         /* WiFi 是否已关联 AP */
     int32_t  rssi;            /* 信号强度 (dBm, 未关联时为 0) */
@@ -48,6 +53,9 @@ typedef struct {
 
 /** 读取运行状态快照 */
 void receiver_stats_get(receiver_stats_t *st); /* receiver.c 实现 */
+
+/** 清零全部运行计数 (网页"计数复位"按钮) */
+void receiver_stats_reset(void); /* receiver.c 实现 */
 
 #ifdef __cplusplus /* C++ 兼容: 外部链接 "C" 结束 */
 } /* C++ 兼容: 声明域结束 */

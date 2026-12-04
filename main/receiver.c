@@ -114,15 +114,15 @@
 #define I2S_GPIO_DOUT      GPIO_NUM_5      /* DAC DIN   */
 
 /* ---------- FEC 缓存 / 环形缓冲参数 ---------- */
-/* 稳定优先配置: 实际延迟 ≈ ring 积压(14~28ms) + DMA 8ms ≈ 22~36ms */
-#define FEC_CACHE_SZ   64                 /* 包缓存槽数: 必须 >= 水位+FEC组+8 (14+8+8=30), 取 64 留足突发余量;
-                                            *  每槽 ~1.4KB (批量包 1344B), 64 槽约 84KB, 整体放 PSRAM */
-#define FEC_GROUP_REC  8                  /* 记录最近 FEC 组状态 (8 组 × 7 包 × 7ms ≈ 392ms 历史) */
-#define RING_PKTS      48                 /* 环形缓冲容量 (帧): 必须 > 上限+7 (=35), 取 48 留一个批量包余量 */
-#define TARGET_WMARK   14                 /* 起播水位 (帧): 2 个批量包, 低于 7 会在批量流下周期欠载 → 叭叭声 */
-#define RING_HIGH_PKTS 28                 /* 积压上限 (帧): 水位 + 14 (=2 个批量包); 必须 >= 水位+7,
-                                           *  否则每来一个批量包就触发裁剪, 丢掉真实音频 → 轻微卡顿 */
-#define RING_TRIM_PKTS 14                 /* 裁剪回水位 (帧): 与起播水位一致, 形成迟滞, 稳态积压 14~28ms */
+/* 低延时配置: 实际延时 ≈ ring 积压(12~28ms) + DMA 8ms ≈ 20~36ms.
+ * 收发两端时钟有约 0.2% 固有偏差, 长期运行 buffer 会缓慢漂移.
+ * 温和 trim (单次最多 4 包) 让漂移被平滑吸收, 不产生骤降式 underrun. */
+#define FEC_CACHE_SZ   64
+#define FEC_GROUP_REC  8
+#define RING_PKTS      56                 /* 容量够大, 不影响延时 (容量 ≠ 积压) */
+#define TARGET_WMARK   14                 /* 起播水位 */
+#define RING_HIGH_PKTS 28                 /* 积压上限: 超过触发温和 trim (单次最多丢 4 包) */
+#define RING_TRIM_PKTS 12                 /* 裁剪回水位: 温和 trim 多轮收敛 */
 
 /* ---------- 定时播出参数 ---------- */
 /* 播放时钟: late_ms = (时钟 - ts) + DMA - PLAYOUT_LEAD
@@ -134,10 +134,20 @@
                                           *  需覆盖 传输6 + 最坏FEC等待49 + 上限28 + DMA8 - 门限25 ≈ 66, 取 72 留余量 */
 #define I2S_DMA_DEPTH_MS  8               /* DMA 深度 (4×96帧 = 384帧 = 8ms), 纠偏时补偿 */
 #define LATE_DROP_MS      25              /* 比播出时刻晚 >25ms 才丢该包 (水位正常时不丢) */
+/* wall 模式 abs_off 慢速闭环: 让 late 收敛到目标值, 自动吸收 SNTP 校时跳变 / 收发时钟漂移.
+ * 原来只在 late<-500 或 late>250 时一次性纠正, 一旦墙钟跳几十 ms, 偏置就永久保留,
+ * 整条流的 late 被抬到 25ms 门限之上 → 每一帧都判"迟到"丢弃 (实测 800+ 帧/秒, 输出只剩隐藏帧) */
+#define ABS_OFF_TARGET_MS   8             /* 闭环目标 late (ms): 距丢帧门限留 17ms 抖动余量 */
+#define ABS_OFF_TRIM_FRAMES 200           /* 小偏差: 每 200 帧 (≈200ms) 修正 1ms → 5ms/s */
+#define ABS_OFF_FAST_MS     20            /* 大偏差门限 (ms) */
+#define ABS_OFF_FAST_FRAMES 20            /* 大偏差: 每 20 帧修正 1ms → 50ms/s */
+#define ABS_OFF_SNAP_MS     40            /* 超大偏差: 直接一次性重锚 (不必慢慢磨) */
+#define ABS_OFF_SNAP_HOLD   20            /* 超大偏差需连续 20 帧 (20ms) 才算时基失配, 网络突发不误伤 */
 #define DRAIN_FILL_MAX    7              /* 单次排水最多补 7 帧静音 (=1 个批量包), 保证缺包后几 ms 内追上最新包 */
 #define GAP_JUMP_PKTS     32              /* 落后最新包超过该值就跳时间轴, 不再补几十 ms 静音 */
-#define GAP_BRIDGE_MARGIN 2               /* 缺口桥接余量 (帧): ring 剩余 <= 整包帧数 + 该值 就先补隐藏帧,
-                                           *  不再干等尾随 FEC 包 (FEC 组窗口 7 x B ms 远大于 ring 深度 14ms) */
+#define GAP_BRIDGE_MIN_RING 2             /* 保守桥接触发线 (帧): 只有 ring 剩 <=2 帧 (真的马上要空)
+                                           * 才提前补隐藏帧; 只要还有 3 帧以上真实音频就继续等迟到包,
+                                           * 避免把"本来能正常播放"的帧换成隐藏帧 (听感=高频呼吸感) */
 #define TS_SANE_MS        2000            /* ts 与本地墙钟偏差超过 2s 视为发送端 ts 非墙钟, 回退本地锚定 */
 #define SYNC_WAIT_MS      10000           /* 起播前最长等待对时 (方案 A §F1 超时兜底): 超时降级为按 seq 播放 */
 #define NTP_SYNC_INTERVAL_MS 20000        /* NTP 刷新周期 20s (RFC4330 下限 15s); 压小多箱间晶振漂移 */
@@ -184,7 +194,13 @@ static struct { /* 统计结构体: 网络/I2S 运行计数 */
     uint32_t late_drop;    /* 因"时间戳落后"被丢弃的帧数 (没声音的直接原因之一) */
     uint32_t late_jump;    /* 时基跳变重锚次数 (late < -500ms: 发端重启/换曲/ts 基准突变) */
     uint32_t late_fix;     /* 严重滞后强制重建时基次数 (late > 250ms: 时基长期不一致) */
+    uint32_t trimmed;      /* 缓冲回收跳过的帧数 (积压过深时平滑前移时间轴) */
 } s_stats; /* 全局统计实例 */
+
+/* 到达间隔探针: 判断卡顿是"网络突发"还是"本机阻塞" (每 5s 统计窗清零) */
+static volatile uint32_t s_dbg_gap_max_ms; /* 窗内最大相邻包到达间隔 (ms) */
+static volatile uint32_t s_dbg_gap_gt15;   /* 窗内 >15ms 的到达间隔次数 */
+static int64_t           s_dbg_last_rx_us; /* 上一包到达时刻 */
 
 /* ============ FEC 恢复缓存 ============ */
 typedef struct { /* FEC 缓存槽: 按 seq 散列缓存最近收到的数据包 */
@@ -198,13 +214,15 @@ typedef struct { /* FEC 缓存槽: 按 seq 散列缓存最近收到的数据包 
 static pkt_cache_t *s_cache;             /* FEC 包缓存 (FEC_CACHE_SZ 槽, app_main 中分配到 PSRAM) */
 
 typedef struct { /* FEC 组状态记录: 标记某组是否已收到/可恢复 */
-    uint16_t fec_seq;      /* FEC 包 seq */
-    uint8_t  state;        /* 0=未用, 1=已收且组内可恢复/冗余, 2=已收但组内缺>1 无法恢复 */
-    uint8_t  window;       /* 组大小: 10=1ms 流 / 5=批量流 */
+    uint16_t fec_seq;      /* FEC 包 seq (=组首包 seq - 1, 发端 e[4]-N) */
+    uint8_t  state;        /* 0=未用, 1=已恢复/全齐(冗余), 2=已判死刑(缺>1且永远等不到), 3=待恢复(已收FEC但乱序未齐, 每次 drain 重检) */
+    uint8_t  window;       /* 组大小: 10=1ms 流 / 7=批量流 */
     bool     valid; /* 记录有效标志 */
 } fec_group_state_t; /* 组状态类型定义结束 */
 
 static fec_group_state_t s_fec_groups[FEC_GROUP_REC]; /* 最近 FEC 组状态环形记录 (8 项, 80ms 窗口) */
+static uint8_t  s_fec_payload[FEC_GROUP_REC][BATCH_MAX_PAYLOAD]; /* FEC 校验包载荷缓存 (state=3 待恢复时保留, 最多 8×1344=10KB) */
+static uint16_t s_fec_len[FEC_GROUP_REC];         /* 对应载荷长度 (192=1ms 流 / 192×B=批量流) */
 
 static uint16_t s_last_played = 0; /* 已播放到的最大包 seq */
 static bool     s_has_last    = false; /* 是否已确定播放起点 */
@@ -250,7 +268,7 @@ static bool fec_group_covers(uint16_t seq, uint8_t *state_out) /* 查询某数�
     for (int i = 0; i < FEC_GROUP_REC; i++) { /* 遍历全部组状态记录 */
         if (!s_fec_groups[i].valid) continue; /* 跳过无效记录 */
         uint16_t d = (uint16_t)(seq - s_fec_groups[i].fec_seq); /* 计算与 FEC 包的相对偏移 (uint16 回绕安全) */
-        if (d >= 1 && d <= s_fec_groups[i].window) { /* 落在保护窗口 [1, N] 即被覆盖 */
+        if (d >= 1 && d <= s_fec_groups[i].window) { /* 落在保护窗口 [F+1, F+N] 即被覆盖 */
             *state_out = s_fec_groups[i].state; /* 输出该组的恢复状态供调用方决策 */
             return true; /* 命中返回 true */
         } /* 条件结束 */
@@ -505,46 +523,80 @@ static bool deliver_pkt(pkt_cache_t *p) /* 将缓存包交付给环形缓冲; �
 
 /* ============ FEC 处理 ============ */
 /* 收到 FEC 包: fec_seq=F, 保护数据包 seq 落在 [F+1, F+n] (uint16 回绕);
- * n=10 (pt=97, 1ms 流) 或 n=5 (pt=101, 批量流);
- * 批量流载荷 B x 192B, 包间 ts 增量 = 48 x B */
-static void handle_fec(uint16_t fec_seq, const uint8_t *fec_data, uint16_t fec_len, uint8_t n) /* 处理 FEC 校验包: 异或还原窗口内丢失的 1 个数据包 */
+ * 发端公式: FEC_seq = (e[4] - N) & 0xFFFF (e[4] 先自增再打包, 故 F = 组首包 seq - 1);
+ * 批量流载荷 B x 192B, 包间 ts 增量 = 48 x B
+ *
+ * 关键: 收到 FEC 包时只记录组状态和载荷, 不立即做恢复决策.
+ * 原因: 网络乱序时 FEC 包可能先于同组的部分数据包到达,
+ * 此时 cnt < n-1 并非真的"坏组", 只是等迟到包.
+ * 恢复逻辑抽成 try_fec_recover_all(), 每次 drain_pkts() 都重检,
+ * 只要数据包陆续到齐就能自动恢复. */
+static void handle_fec(uint16_t fec_seq, const uint8_t *fec_data, uint16_t fec_len, uint8_t n) /* 收到 FEC 校验包: 存载荷+标记待恢复, 不立即决策 */
 { /* 函数体开始 */
-    uint8_t xor_buf[BATCH_MAX_PAYLOAD]; /* 异或累加缓冲区 (最大 1344 字节) */
-    uint8_t b = (uint8_t)(fec_len / PAYLOAD_LEN); /* 每包毫秒数: 1=1ms 流 / 2~7=批量流 */
-    if (b == 0) return; /* 长度异常: 忽略 */
-    memset(xor_buf, 0, fec_len); /* 异或缓冲清零 */
-    int      cnt     = 0; /* 已收集到的数据包计数 */
-    uint16_t missing = 0; /* 记录缺失包的 seq (缺 1 包时用于恢复) */
-    uint16_t known_seq = 0; /* 已知包 seq (用于推算缺失包 ts) */
-    uint32_t known_ts  = 0; /* 已知包 ts */
+    if (fec_len == 0) return; /* 长度异常: 忽略 */
+    int slot = fec_seq % FEC_GROUP_REC; /* 环形槽号 */
+    memcpy(s_fec_payload[slot], fec_data, fec_len); /* 缓存 FEC 载荷 (供后续被动恢复) */
+    s_fec_len[slot] = fec_len; /* 记录长度 */
+    fec_group_set(fec_seq, 3, n); /* 标记 state=3: 已收 FEC, 等迟到包后再恢复 */
+} /* 函数结束 */
 
-    for (int i = 1; i <= n; i++) { /* 遍历保护窗口 [fec_seq+1, fec_seq+n] */
-        uint16_t seq = (uint16_t)(fec_seq + i); /* 计算窗口内数据包 seq */
-        pkt_cache_t *p = cache_get(seq); /* 从缓存查询该包 */
-        if (p && p->len == fec_len) { /* 包在缓存中且长度匹配同一流 */
-            for (int j = 0; j < fec_len; j++) xor_buf[j] ^= p->data[j]; /* 逐字节异或累加, 用于还原缺失包 */
-            cnt++; /* 计数加一 */
-            known_seq = seq; known_ts = p->ts; /* 记录一个已知包, 恢复时推算 ts */
-        } else { /* 包缺失 (或长度不等于 FEC 组, 视为不同流) */
-            missing = seq; /* 记录缺失包序号 */
-        } /* 缺失分支结束 */
-    } /* 窗口循环结束 */
+/* 被动恢复: 遍历所有 state=3 的 FEC 组, 用当前缓存状态重新尝试恢复.
+ * 调用时机: drain_pkts() 开头 (每次有新包入缓存都会触发). */
+static void try_fec_recover_all(void) /* 扫描所有待恢复 FEC 组, 用当前缓存状态重试 */
+{ /* 函数体开始 */
+    for (int g = 0; g < FEC_GROUP_REC; g++) { /* 遍历全部组记录 */
+        if (!s_fec_groups[g].valid || s_fec_groups[g].state != 3) continue; /* 只处理待恢复的组 */
+        uint16_t F   = s_fec_groups[g].fec_seq; /* FEC seq */
+        uint8_t  n   = s_fec_groups[g].window;  /* 组大小 (7/10) */
+        uint16_t flen = s_fec_len[g];           /* FEC 载荷长度 (192 ~ 1344) */
+        if (flen == 0) { s_fec_groups[g].state = 2; continue; } /* 无载荷, 不可能恢复 */
+        uint8_t b = (uint8_t)(flen / PAYLOAD_LEN); /* 每包毫秒数 */
+        if (b == 0) { s_fec_groups[g].state = 2; continue; }
 
-    if (cnt == n) { /* 情况1: 窗口内全部收到, 无需恢复 */
-        fec_group_set(fec_seq, 1, n);        /* 冗余包, 无丢包 */
-    } else if (cnt == n - 1) { /* 情况2: 恰好缺 1 包, 用 FEC 校验包异或还原 */
-        for (int j = 0; j < fec_len; j++) xor_buf[j] ^= fec_data[j]; /* 校验包逐字节异或, 还原出缺失包内容 */
-        /* 推算缺失包的 ts: 1ms 流每包差 48, 批量流每包差 48 x B */
-        uint32_t recovered_ts = known_ts + (uint32_t)seq_diff(missing, known_seq) * (48u * b);
-        cache_put(missing, recovered_ts, xor_buf, fec_len); /* 恢复缺失包入缓存 (带推算 ts) */
-        fec_group_set(fec_seq, 1, n); /* 记录该 FEC 组已处理 (防止后续按缺包重复静音) */
-        s_stats.recovered++; /* 恢复成功计数加一 */
-        /* 不逐包打印日志! 115200 波特下每行阻塞 UART ~5ms, 密集恢复时日志本身
-         * 会堵死收包循环造成二次突发丢包 (恢复/坏组日志曾在 100ms 内连打 10 行) */
-    } else { /* 情况2 结束 */
-        fec_group_set(fec_seq, 2, n);        /* 缺 >1 包, 无法恢复, 缺口将静音 */
-        s_stats.fec_bad++; /* 坏组数计入汇总, 由 stat 任务每 5 秒统一输出 */
-    } /* 情况3 结束 */
+        /* 遍历保护窗口 [F+1, F+n], 检查当前缓存中有多少包 */
+        uint8_t  xor_buf[BATCH_MAX_PAYLOAD]; /* 异或累加缓冲 */
+        memset(xor_buf, 0, flen);
+        int      cnt = 0;          /* 已在缓存中的包数 */
+        uint16_t missing = 0;      /* 缺失包 seq (缺 1 时恢复用) */
+        int      miss_cnt = 0;     /* 缺失包总数 */
+        uint16_t known_seq = 0; uint32_t known_ts = 0; /* 已知包 (推算缺失包 ts) */
+        for (int i = 1; i <= n; i++) { /* 窗口 [F+1, F+n] —— 组首包在 F+1 */
+            uint16_t seq = (uint16_t)(F + i);
+            pkt_cache_t *p = cache_get(seq);
+            if (p && p->len == flen) { /* 包在缓存且长度匹配同一流 */
+                for (int j = 0; j < flen; j++) xor_buf[j] ^= p->data[j];
+                cnt++;
+                known_seq = seq; known_ts = p->ts;
+            } else {
+                if (miss_cnt == 0) missing = seq; /* 第一个缺失包 */
+                miss_cnt++;
+            }
+        }
+
+        if (cnt == n) { /* 全部到齐 —— 冗余包, 无需恢复 */
+            s_fec_groups[g].state = 1;
+        } else if (miss_cnt == 1) { /* 恰好缺 1 包 —— XOR 恢复 */
+            for (int j = 0; j < flen; j++) xor_buf[j] ^= s_fec_payload[g][j]; /* 加 FEC 校验 */
+            uint32_t recovered_ts = known_ts + (uint32_t)seq_diff(missing, known_seq) * (48u * b);
+            cache_put(missing, recovered_ts, xor_buf, flen); /* 恢复出的包入缓存 */
+            s_fec_groups[g].state = 1; /* 标记已处理 */
+            s_stats.recovered++;
+        } else { /* miss_cnt >= 2: 缺 >1 包, 现在还恢复不了 */
+            /* 检查是否已无希望: 最新缓存包是否已远超过该窗口 (>= GAP_JUMP_PKTS) */
+            uint16_t newest = 0; bool has_new = false;
+            for (int i = 0; i < FEC_CACHE_SZ; i++) {
+                if (s_cache[i].valid && (!has_new || seq_gt(s_cache[i].seq, newest))) {
+                    newest = s_cache[i].seq; has_new = true;
+                }
+            }
+            if (has_new && seq_diff(newest, (uint16_t)(F + n)) > GAP_JUMP_PKTS) {
+                /* 最新包已远超窗口末尾 → 迟到包永远不会到了 */
+                s_fec_groups[g].state = 2;
+                s_stats.fec_bad++;
+            }
+            /* 否则保持 state=3, 等下次 drain 再检查 */
+        }
+    } /* 组遍历结束 */
 } /* 函数结束 */
 
 /* ============ 按序投递 (drain) ============ */
@@ -560,6 +612,7 @@ static bool deliver_silence_n(int n) /* 连续补 n 个 1ms 静音, ts 单调推
 
 static void drain_pkts(void) /* 排水: 尽量按 seq 顺序从缓存交付可连续播放的包 */
 { /* 函数体开始 */
+    try_fec_recover_all(); /* 每次 drain 开头先尝试被动恢复所有待恢复 FEC 组 */
     int sil = 0; /* 本次 drain 已插入的静音段数, 限制单次最多补 1 个 ring 深度,
                     防止 seq 大跳变时在收包循环里空转几万个循环 (曾观察到单次 +6.6 万) */
     const int frames = (s_batch_b >= 1 && s_batch_b <= BATCH_MAX_B) ? s_batch_b : 1; /* 每包毫秒数 (缺 1 包补 frames ms) */
@@ -592,7 +645,11 @@ static void drain_pkts(void) /* 排水: 尽量按 seq 顺序从缓存交付可�
         uint8_t fstate = 0; /* 下一包缺失: 查询是否被已收 FEC 组覆盖 */
         if (fec_group_covers(next, &fstate)) { /* 已收 FEC 组覆盖该 seq (包确实发出但本机缺失) */
             /* 该缺口所在 FEC 组已收到: 若已恢复成功则上面 cache_get 会命中;
-             * 到这里说明原包丢失且未能恢复, 静音推进 (批量流补齐 B ms, 不会堆积) */
+             * 到这里说明原包丢失且未能恢复, 静音推进 (批量流补齐 B ms, 不会堆积).
+             * 但"组已收到"不代表这个包不会再迟到: WiFi 乱序时 FEC 包可能先于同组数据包到达.
+             * 实测(jump=0 fix=0 badlen=0 fecbad=0 却 miss 168 帧/s) 正是这种情况 ——
+             * ring 还有余量时先等这个包, 只有余量见底才用静音填 (与下面桥接同一策略) */
+            if (ring_pkt_cnt() > (uint32_t)GAP_BRIDGE_MIN_RING) break; /* 还有真实音频可播: 等乱序包赶回 */
             if (sil++ >= DRAIN_FILL_MAX) break; /* 单次排水上限: 保证缺包后在几 ms 内追平最新包 */
             if (!deliver_silence_n(frames)) break; /* ring 满则停, 绝不越过未入队的包推进进度 */
             s_last_played = next; /* 静音也推进播放进度 */
@@ -631,6 +688,9 @@ static void drain_pkts(void) /* 排水: 尽量按 seq 顺序从缓存交付可�
                     ESP_LOGW(TAG, "seq gap too large (%d pkt), skip to newest %u", (int)back, (unsigned)newest); /* 罕见事件, 允许打印 */
                     continue; /* 重新排水 (next=newest 应从缓存命中) */
                 } /* 大缺口跳转分支结束 */
+                /* 缺口不大: ring 还有余量就继续等 —— 乱序/迟到包在缓冲耗尽前仍能赶回,
+                 * 立刻补静音会把它变成永久缺口 (实测 miss 与 ring 见底强相关) */
+                if (ring_pkt_cnt() > (uint32_t)GAP_BRIDGE_MIN_RING) break; /* 还有真实音频可播: 等这个包 */
                 if (sil++ >= DRAIN_FILL_MAX) break; /* 单次排水上限: 几 ms 内追平, 不长时间占用收包任务 */
                 if (!deliver_silence_n(frames)) break; /* ring 满则停, 等 i2s 消耗 */
                 s_last_played = next; /* 推进播放进度 */
@@ -638,14 +698,27 @@ static void drain_pkts(void) /* 排水: 尽量按 seq 顺序从缓存交付可�
                 if (s_batch_b > 1) s_stats.missed_batch += (uint32_t)frames; /* 批量流单独统计 */
                 continue; /* 继续排水 */
             } /* 落后过多分支结束 */
+
+            /* 保守桥接 (只在 ring 见底 + 确实存在缺口时):
+             * 旧版用 "gap_ms >= ring" 判得太早 —— ring 还有十几毫秒真实音频就把后面的洞填掉,
+             * 等于把本来能正常播的帧换成隐藏帧, 听感是密集的呼吸感/水波纹.
+             * 现在: 只有 ring 真的马上要空才补, 且一次只补一包 (=frames ms), 让控制权尽快回到收包任务.
+             * 注意: 必须 back > 0 才进来 —— back <= 0 表示缓存里最新包比待播 seq 还旧 (乱序旧包),
+             * 此时没有"缺口"可填, 若继续 continue 会原地空转, 收包任务被永久卡死 (实测 100% 欠载). */
+            if (back > 0 && ring_pkt_cnt() <= (uint32_t)GAP_BRIDGE_MIN_RING) { /* ring 见底且存在缺口 */
+                if (sil++ >= DRAIN_FILL_MAX) break; /* 单次排水上限: 每次都计数, 保证一定退出 */
+                if (!deliver_silence_n(frames)) break; /* ring 满/失败则停, 不空转 */
+                s_last_played = next; /* 时间轴前移一个包 (=frames ms) */
+                s_stats.missed += (uint32_t)frames; /* 缺包计数 (按 ms 计) */
+                if (s_batch_b > 1) s_stats.missed_batch += (uint32_t)frames; /* 批量流单独统计 */
+                continue; /* 继续排水: 下一轮可能命中已到达的真实包 */
+            } /* 保守桥接分支结束 */
         } /* 有效最新包判断结束 */
 
-        /* 缺口还在等尾随 FEC 包, 但 ring 即将见底: 先用隐藏帧桥接该缺口, 避免消费端被抽空 (欠载).
-         * 原因: 批量流 FEC 组 = 7 x B ms (最坏 49ms) 远大于 ring 深度 (14ms), FEC 包到达前
-         * 这一段缺口会一直阻塞排水 → ring 抽空 → 每秒几十次欠载.
-         * 桥接 1 帧 = 推后 1 帧时间轴 (= frames ms), 与正常播放节奏一致, 不增加延迟;
-         * 只是把"已无法及时听到"的缺口提前用隐藏帧填掉, 后续真实包仍按原节奏播出. */
-        if (ring_pkt_cnt() <= (uint32_t)(frames + GAP_BRIDGE_MARGIN)) { /* ring 只剩一个整包余量 */
+        /* 兜底桥接 (无缓存包可比对时): 缺口还在等尾随 FEC 包, 但 ring 只剩 <=2 帧真实音频,
+         * 先用隐藏帧桥接, 避免消费端被抽空 (欠载). 桥接 1 包 = 推后 frames ms 时间轴,
+         * 与正常播放节奏一致, 不增加延迟; 后续真实包仍按原节奏播出. */
+        if (ring_pkt_cnt() <= (uint32_t)GAP_BRIDGE_MIN_RING) { /* ring 真的见底 */
             if (sil++ >= DRAIN_FILL_MAX) break; /* 单次排水上限 */
             if (!deliver_silence_n(frames)) break; /* ring 满则停 */
             s_last_played = next; /* 隐藏帧同样推进播放进度 */
@@ -663,6 +736,8 @@ static void stream_resync(uint32_t new_ssrc) /* new_ssrc: 新会话的完整 SSR
 { /* 函数体开始 */
     memset(s_cache, 0, FEC_CACHE_SZ * sizeof(pkt_cache_t)); /* 清包缓存 */
     memset(s_fec_groups, 0, sizeof(s_fec_groups)); /* 清 FEC 组记录 */
+    memset(s_fec_payload, 0, sizeof(s_fec_payload)); /* 清 FEC 载荷缓存 */
+    memset(s_fec_len, 0, sizeof(s_fec_len)); /* 清 FEC 载荷长度 */
     ring_reset(); /* 清上一条流在 ring 中的积压 */
     s_has_last    = false; /* 重新找播放起点 */
     s_last_played = 0; /* 播放进度从头开始 */
@@ -867,6 +942,17 @@ static void network_task(void *arg) /* 网络接收任务: 收 RTP 数据包/FEC
             } /* 失败分支结束 */
             if (len < (int)RTP_HDR_LEN) { s_stats.rx_short++; continue; } /* 短于 RTP 头: 计数后丢弃 (用于 UDP 可达性测试) */
 
+            /* 到达间隔探针: 记录相邻 UDP 包之间的最大空档, 用于区分"网络突发"与"本机收包阻塞" */
+            { /* 独立作用域 */
+                int64_t rxus = esp_timer_get_time(); /* 本包到达时刻 */
+                if (s_dbg_last_rx_us > 0 && rxus > s_dbg_last_rx_us) { /* 有上一包 */
+                    uint32_t gap = (uint32_t)((rxus - s_dbg_last_rx_us) / 1000); /* 间隔 (ms) */
+                    if (gap > s_dbg_gap_max_ms) s_dbg_gap_max_ms = gap; /* 窗内最大间隔 */
+                    if (gap > 15) s_dbg_gap_gt15++; /* 超过 15ms 的空档计数 */
+                } /* 有上一包分支结束 */
+                s_dbg_last_rx_us = rxus; /* 记录本包时刻 */
+            } /* 探针作用域结束 */
+
             rtp_header_t *hdr = (rtp_header_t *)pkt; /* 将缓冲区强转为 RTP 头结构 */
             uint16_t seq  = ntohs(hdr->seq); /* 序号转主机序 */
             uint32_t ssrc = ntohl(hdr->ssrc); /* SSRC 转主机序 */
@@ -939,7 +1025,9 @@ static void stat_task(void *arg) /* 运行统计打印任务: 独立于收包循
         uint32_t total_pkts = s_stats.rx_data + s_stats.rx_batch; /* 累计收到的数据包 */
         int64_t  now_us = esp_timer_get_time(); /* 当前时刻 */
         if (s_rate_prev_us > 0 && now_us > s_rate_prev_us) { /* 有上次采样 */
-            uint64_t d = (uint64_t)(total_pkts - s_rate_prev_pkts) * 1000000ULL; /* 增量折算到每秒 */
+            /* 网页"计数复位"后 total 会小于上次采样, 直接相减会无符号回绕成天文数字 */
+            uint32_t dp = (total_pkts >= s_rate_prev_pkts) ? (total_pkts - s_rate_prev_pkts) : 0; /* 本窗新增包数 */
+            uint64_t d = (uint64_t)dp * 1000000ULL; /* 增量折算到每秒 */
             s_dbg_rx_pps = (uint32_t)(d / (uint64_t)(now_us - s_rate_prev_us)); /* 包/秒 */
         }
         s_rate_prev_pkts = total_pkts; /* 记录本次累计值 */
@@ -956,7 +1044,7 @@ static void stat_task(void *arg) /* 运行统计打印任务: 独立于收包循
                 strftime(wall, sizeof(wall), "%H:%M:%S", &tm_now); /* 只打印时分秒, 行长可控 */
             } /* 转换成功分支结束 */
         } /* 对时分支结束 */
-        ESP_LOGI(TAG, "stat: rx=%lu fec=%lu rec=%lu fecbad=%lu miss=%lu late_drop=%lu jump=%lu fix=%lu drop=%lu under=%lu bad_ssrc=%lu short=%lu badlen=%lu pt100=%lu/%lu miss100=%lu late=%ld/%ld/%ldms ring=%lu mode=%s synced=%d ntp=%s syncs=%lu wall=%s.%03ld off=%ldms abs_off=%ldms", /* 日志: 收/校/恢/坏组/缺/落后丢/跳变/强制重建/丢/欠载/非法SSRC/短包/长度异常/批量收包/批量FEC/批量缺帧/late(末/最小/最大)/ring/定时模式/对时状态/授时server/对时次数/墙钟(含毫秒)/偏差/绝对纠偏 */
+        ESP_LOGI(TAG, "stat: rx=%lu fec=%lu rec=%lu fecbad=%lu miss=%lu late_drop=%lu jump=%lu fix=%lu drop=%lu under=%lu bad_ssrc=%lu short=%lu badlen=%lu pt100=%lu/%lu miss100=%lu late=%ld/%ld/%ldms ring=%lu mode=%s synced=%d ntp=%s syncs=%lu wall=%s.%03ld off=%ldms abs_off=%ldms trim=%lu gap=%lu/%lu", /* 日志: 收/校/恢/坏组/缺/落后丢/跳变/强制重建/丢/欠载/非法SSRC/短包/长度异常/批量收包/批量FEC/批量缺帧/late(末/最小/最大)/ring/定时模式/对时状态/授时server/对时次数/墙钟(含毫秒)/偏差/绝对纠偏/缓冲回收/到达间隔 */
                  (unsigned long)s_stats.rx_data, (unsigned long)s_stats.rx_fec, /* 数据包与 FEC 包计数 */
                  (unsigned long)s_stats.recovered, (unsigned long)s_stats.fec_bad, /* 恢复数与不可恢复组数 */
                  (unsigned long)s_stats.missed, /* 静音补缺计数 (ms) */
@@ -970,7 +1058,10 @@ static void stat_task(void *arg) /* 运行统计打印任务: 独立于收包循
                  (long)s_dbg_late_ms, (long)s_dbg_late_min, (long)s_dbg_late_max, /* late 末值/窗内最小/窗内最大 */
                  (unsigned long)ring_pkt_cnt(), s_dbg_use_wall ? "wall" : "anchor", /* ring 深度 / 当前定时模式 */
                  (int)synced, s_sntp_server, (unsigned long)s_ntp_sync_cnt, /* 对时状态 / 当前 server / 成功次数 */
-                wall, wall_ms, (long)s_ntp_offset_ms, (long)s_dbg_abs_off_ms); /* 墙钟 HH:MM:SS.mmm / 墙钟-发端 ts / 绝对纠偏 */
+                wall, wall_ms, (long)s_ntp_offset_ms, (long)s_dbg_abs_off_ms, /* 墙钟 HH:MM:SS.mmm / 墙钟-发端 ts / 绝对纠偏 */
+                (unsigned long)s_stats.trimmed, (unsigned long)s_dbg_gap_max_ms, (unsigned long)s_dbg_gap_gt15); /* 缓冲回收帧数 / 窗内最大到达间隔 / >15ms 空档次数 */
+        s_dbg_gap_max_ms = 0; /* 到达间隔窗清零 */
+        s_dbg_gap_gt15   = 0; /* 空档计数窗清零 */
         /* 时间对照: 本地墙钟 vs 发端 RTP ts 折算的时刻 (直观判断两侧时基是否一致) */
         { /* 独立作用域, 避免污染统计打印变量 */
             struct timeval tv; /* 当前本地墙钟 (含毫秒) */
@@ -1042,6 +1133,11 @@ void receiver_stats_get(receiver_stats_t *st) /* 填充当前运行状态 */
     st->silence_ms    = s_stats.missed + s_stats.missed_batch; /* 累计补静音 */
     st->underrun      = s_stats.underrun; /* 欠载次数 */
     st->late_drop     = s_stats.late_drop; /* 迟到丢帧 */
+    st->trimmed       = s_stats.trimmed; /* 积压回收帧数 */
+    st->dropped       = s_stats.dropped; /* ring 满丢弃包数 */
+    st->fec_bad       = s_stats.fec_bad; /* 不可恢复 FEC 组数 */
+    st->gap_max_ms    = s_dbg_gap_max_ms; /* 窗内最大到达间隔 */
+    st->gap_gt15      = s_dbg_gap_gt15; /* 窗内 >15ms 间隔次数 */
     st->use_wall      = s_dbg_use_wall;  /* 定时模式 */
     { /* WiFi 信号强度 (与 stat 日志同源) */
         wifi_ap_record_t ap; /* AP 信息 */
@@ -1050,6 +1146,17 @@ void receiver_stats_get(receiver_stats_t *st) /* 填充当前运行状态 */
         st->rssi    = st->wifi_up ? ap.rssi : 0; /* 信号强度 dBm */
         st->channel = st->wifi_up ? (uint32_t)ap.primary : 0; /* 当前信道 */
     }
+} /* 函数结束 */
+
+/* 计数复位: 清零全部运行计数与抖动/late 窗口统计 (升级网页"计数复位"按钮触发);
+ * 不动时钟同步状态 / 纠偏偏移 / 播放时基, 避免影响正在播放的音频 */
+void receiver_stats_reset(void) /* 计数清零, 重新开始累计 */
+{ /* 函数体开始 */
+    memset(&s_stats, 0, sizeof(s_stats)); /* 全部统计计数清零 */
+    s_dbg_rx_pps    = 0; /* 收包速率 (下一统计窗重新计算) */
+    s_dbg_jitter_ms = 0; /* 网络抖动 EMA */
+    s_dbg_late_min  = 0; /* late 窗口最小值 */
+    s_dbg_late_max  = 0; /* late 窗口最大值 */
 } /* 函数结束 */
 
 /* ============ 发现广播: WiFi 就绪后周期性 UDP 广播 本机声道+IP, 供 PC 发送端建立单播 ============ */
@@ -1232,56 +1339,123 @@ static void amp_play_once(void) /* 首次真实音频前调用: 让 ACM8815 进 
 } /* 函数结束 */
 
 /* ============ 欠载/缺包隐藏 (避免数字零硬切造成"叭"声) ============
- * 只由 i2s 任务读写, 无并发; 隐藏帧以"最后一帧真实音频"为源逐毫秒衰减,
- * 数据恢复后前 FADE_IN_FRAMES 帧做淡入, 消除 0→满幅的阶跃 */
+ * 只由 i2s 任务读写, 无并发; 隐藏帧保持"最后一帧的末样本电平"并逐毫秒衰减,
+ * 数据恢复后前 FADE_IN_FRAMES 帧做淡入, 消除 0→满幅的阶跃.
+ * 增益一律"逐样本"线性过渡 (块首值 = 上一块块尾值), 不能整块乘同一增益:
+ * 整块乘会在块边界产生增益阶跃, 衰减时就是 1kHz 的"嗞/嗡"声. */
 #define CONCEAL_FADE_IN_FRAMES 3      /* 恢复后淡入帧数 (3ms) */
+#define CONCEAL_REPEAT_FRAMES  2      /* 短空档重复末帧波形的帧数: 1~2ms 空档几乎不可闻
+                                       * (低于此长度只重复波形, 不衰减, 不产生直流阶跃) */
 #define CONCEAL_TAIL_Q8        8      /* 衰减到该增益以下 (约 3%) 视为静音 */
 
-static uint8_t  s_last_pcm[PAYLOAD_LEN]; /* 最后一帧真实音频 (隐藏源) */
+static uint8_t  s_last_pcm[PAYLOAD_LEN]; /* 最后一帧真实音频 (取末样本作隐藏电平) */
 static bool     s_have_last;             /* 是否已有可用的隐藏源 */
-static uint16_t s_conceal_gain_q8 = 256; /* 隐藏帧增益 (Q8) */
+static uint16_t s_gain_q8 = 256;         /* 上一块块尾的输出增益 (Q8), 下一块从它平滑续接 */
 static uint8_t  s_fade_in_left;          /* 剩余淡入帧数 */
+static uint8_t  s_conceal_run;           /* 连续隐藏帧计数 (短空档保持电平, 长空档才衰减) */
 
-static void pcm_scale(uint8_t *dst, const uint8_t *src, uint32_t gain_q8) /* 32bit PCM 逐样本乘增益 */
+/* 32bit PCM 逐样本增益: 块首 g0 → 块尾 g1 (Q8 线性过渡), 保证块间增益连续;
+ * hold=true 时 48 个样本都取 src[0] (保持电平), 用于隐藏帧. */
+static void pcm_gain(uint8_t *dst, const uint8_t *src, bool hold, int32_t g0, int32_t g1) /* 逐样本增益 (可保持电平) */
 { /* 函数体开始 */
-    for (int i = 0; i + 3 < PAYLOAD_LEN; i += 4) { /* 每 4 字节一个样本 (小端) */
-        int32_t v = (int32_t)((uint32_t)src[i] | ((uint32_t)src[i + 1] << 8) |
-                              ((uint32_t)src[i + 2] << 16) | ((uint32_t)src[i + 3] << 24));
-        v = (int32_t)(((int64_t)v * (int32_t)gain_q8) >> 8); /* 按 Q8 增益缩放 */
-        dst[i]     = (uint8_t)(v & 0xFF);
-        dst[i + 1] = (uint8_t)((v >> 8) & 0xFF);
-        dst[i + 2] = (uint8_t)((v >> 16) & 0xFF);
-        dst[i + 3] = (uint8_t)((v >> 24) & 0xFF);
+    const int n = (int)(PAYLOAD_LEN / 4); /* 每帧 48 个 32bit 样本 */
+    for (int i = 0; i < n; i++) { /* 逐样本处理 */
+        const uint8_t *s = src + (hold ? 0 : i * 4); /* 取源样本 (保持模式恒为 src[0]) */
+        int32_t g = g0 + (int32_t)(((int64_t)(g1 - g0) * i) / n); /* 本样本增益: 线性插值 */
+        int32_t v = (int32_t)((uint32_t)s[0] | ((uint32_t)s[1] << 8) |
+                              ((uint32_t)s[2] << 16) | ((uint32_t)s[3] << 24)); /* 小端读 32bit */
+        v = (int32_t)(((int64_t)v * g) >> 8); /* 按 Q8 增益缩放 */
+        dst[i * 4]     = (uint8_t)(v & 0xFF); /* bit[7:0] */
+        dst[i * 4 + 1] = (uint8_t)((v >> 8) & 0xFF); /* bit[15:8] */
+        dst[i * 4 + 2] = (uint8_t)((v >> 16) & 0xFF); /* bit[23:16] */
+        dst[i * 4 + 3] = (uint8_t)((v >> 24) & 0xFF); /* bit[31:24] */
     } /* 样本循环结束 */
 } /* 函数结束 */
 
 static void play_real(const uint8_t *pcm) /* 播放真实音频帧: 必要时淡入, 并更新隐藏源 */
 { /* 函数体开始 */
+    int32_t target = 256; /* 目标增益: 满幅 */
     if (s_fade_in_left) { /* 隐藏/丢包/裁剪之后恢复: 前几帧淡入 */
-        uint32_t g = 256u - (uint32_t)s_fade_in_left * (256u / (CONCEAL_FADE_IN_FRAMES + 1));
-        uint8_t tmp[PAYLOAD_LEN];
-        pcm_scale(tmp, pcm, g); /* 3→64, 2→128, 1→192 (Q8) */
+        target = 256 - (int32_t)s_fade_in_left * (256 / (CONCEAL_FADE_IN_FRAMES + 1)); /* 3→64, 2→128, 1→192 */
         s_fade_in_left--;
+    } /* 淡入分支结束 */
+    if (s_gain_q8 != (uint16_t)target) { /* 与上一块块尾增益不同: 本块内平滑过渡过去 */
+        uint8_t tmp[PAYLOAD_LEN];
+        pcm_gain(tmp, pcm, false, s_gain_q8, target);
         i2s_write_lr(tmp, PAYLOAD_LEN);
-    } else {
+    } else { /* 增益无变化: 直接播 (常态, 零拷贝) */
         i2s_write_lr(pcm, PAYLOAD_LEN);
-    }
+    } /* 分支结束 */
+    s_gain_q8 = (uint16_t)target; /* 记录块尾增益 */
     memcpy(s_last_pcm, pcm, PAYLOAD_LEN); /* 更新隐藏源 */
     s_have_last = true;
-    s_conceal_gain_q8 = 256; /* 复位隐藏衰减 */
+    s_conceal_run = 0; /* 真实帧恢复: 隐藏游程清零 */
 } /* 函数结束 */
 
-static void play_conceal(void) /* 播放隐藏帧: 重复最后一帧并逐毫秒衰减 */
+static void play_conceal(void) /* 播放隐藏帧: 短空档重复末帧波形, 长空档再保持/衰减 */
 { /* 函数体开始 */
     uint8_t buf[PAYLOAD_LEN];
-    if (!s_have_last || s_conceal_gain_q8 < CONCEAL_TAIL_Q8) { /* 无源或已衰减完: 输出静音 */
+    int32_t target;
+    if (!s_have_last) { /* 还没有隐藏源: 只能出静音 */
+        target = 0;
         memset(buf, 0, PAYLOAD_LEN);
-    } else {
-        pcm_scale(buf, s_last_pcm, s_conceal_gain_q8); /* 以上一帧为源缩放 */
-        s_conceal_gain_q8 = (uint16_t)((s_conceal_gain_q8 * 3u) / 4u); /* 每 ms 衰减 25% */
-    }
+    } else if (s_conceal_run < CONCEAL_REPEAT_FRAMES) {
+        /* 短空档 (1~2ms): 原样重复最后一帧波形 (标准 PLC), 波形连续、
+         * 无直流阶跃, 人耳几乎不可闻; 比"保持末样本"明显更平滑 */
+        target = (int32_t)s_gain_q8;
+        if (s_gain_q8 == 256) {
+            memcpy(buf, s_last_pcm, PAYLOAD_LEN); /* 满幅: 零拷贝直重复 */
+        } else {
+            pcm_gain(buf, s_last_pcm, false, s_gain_q8, s_gain_q8); /* 带当前增益重复 */
+        }
+    } else { /* 长空档: 以末样本保持电平, 逐毫秒衰减到静音 */
+        target = (s_gain_q8 >= CONCEAL_TAIL_Q8) ? ((int32_t)s_gain_q8 * 3 / 4) : 0;
+        if (target == 0) {
+            memset(buf, 0, PAYLOAD_LEN);
+        } else {
+            pcm_gain(buf, s_last_pcm + PAYLOAD_LEN - sizeof(int32_t), true, s_gain_q8, target);
+        }
+    } /* 分支结束 */
+    s_gain_q8 = (uint16_t)target; /* 块尾增益续接下一块 */
     s_fade_in_left = CONCEAL_FADE_IN_FRAMES; /* 下次真实帧恢复时淡入 */
+    if (s_conceal_run < 255) s_conceal_run++; /* 连续隐藏帧计数 (封顶防溢出) */
     i2s_write_lr(buf, PAYLOAD_LEN);
+} /* 函数结束 */
+
+/* wall 模式 abs_off 慢速闭环: 把 late 收敛到 ABS_OFF_TARGET_MS.
+ * 只改"丢帧判定基准", 不动播放节奏 (写 DMA 仍是 1 帧/ms), 所以不改变实际延时.
+ * 死区 ±2ms 防抖动; 偏差大时加速; 偏差极大且持续则一次性重锚 (校时/发端时基跳变).
+ * 只由 i2s 任务调用, 静态状态无需加锁. */
+static void abs_off_track(int32_t late_ms) /* 闭环修正 s_dbg_abs_off_ms */
+{ /* 函数体开始 */
+    static uint32_t s_cnt; /* 距上次修正的帧数 */
+    static uint8_t  s_big; /* 连续"超大偏差"帧数 */
+    int32_t err = late_ms - ABS_OFF_TARGET_MS; /* >0: 比目标更晚 (应减小 abs_off); <0: 更早 */
+
+    if (err > -2 && err < 2) { /* 死区: 已收敛, 不再修正 (避免来回抖动) */
+        s_cnt = 0;
+        s_big = 0;
+        return;
+    } /* 死区分支结束 */
+
+    if (err > ABS_OFF_SNAP_MS || err < -ABS_OFF_SNAP_MS) { /* 偏差极大: 多半是墙钟跳变/发端时基整体偏移 */
+        if (++s_big >= ABS_OFF_SNAP_HOLD) { /* 连续 20ms 都是大偏差才重锚 */
+            s_dbg_abs_off_ms -= err; /* abs_off 平移 err 后 late 正好落到目标值 */
+            s_cnt = 0;
+            s_big = 0;
+            ESP_LOGW(TAG, "abs_off snap: late=%ldms -> target %dms, abs_off=%ldms (wall-clock drift)", /* 日志 */
+                     (long)late_ms, ABS_OFF_TARGET_MS, (long)s_dbg_abs_off_ms);
+            return;
+        } /* 重锚分支结束 */
+    } else { /* 普通偏差: 清连续计数 */
+        s_big = 0;
+    } /* 分支结束 */
+
+    uint32_t every = (err > ABS_OFF_FAST_MS || err < -ABS_OFF_FAST_MS)
+                   ? ABS_OFF_FAST_FRAMES : ABS_OFF_TRIM_FRAMES; /* 偏差越大修正越频繁 */
+    if (++s_cnt < every) return; /* 未到修正节拍 */
+    s_cnt = 0;
+    s_dbg_abs_off_ms += (err > 0) ? -1 : 1; /* 每节拍 1ms: 偏晚则减小, 偏早则增大 */
 } /* 函数结束 */
 
 /* ============ I2S 任务: ring -> DAC ============ */
@@ -1390,17 +1564,22 @@ static void i2s_task(void *arg) /* I2S 播放任务: 从环形缓冲取包写 I2
         }
 
         /* ===== 稳态: 绝对墙钟定时播出 ===== */
-        /* 积压上限: ring 长期满 = 延迟锁死 (后续真实包全被 ring_push 丢掉).
-         * 超过 RING_HIGH_PKTS 就丢最旧包追赶到 RING_TRIM_PKTS, 把延迟拉回设计值. */
+        /* 积压温和 trim: 收发两端时钟有约 0.2% 固有偏差, 长期运行 buffer 会缓慢漂移.
+         * 超过 RING_HIGH_PKTS 时每次循环最多丢 4 个最旧包, 把延迟逐步拉回 RING_TRIM_PKTS 附近.
+         * 之前瞬间丢 18 包 (32→14) 导致 buffer 骤降, 紧跟着就 underrun —— 现在温和 trim
+         * 不产生深度震荡, 同时不改变稳态延时 (RING_HIGH_PKTS 提高后 trim 触发本身就很少). */
         {
             uint32_t n = ring_pkt_cnt(); /* 当前积压包数 */
             if (n > (uint32_t)RING_HIGH_PKTS) { /* 积压过高 */
-                uint32_t drop = n - (uint32_t)RING_TRIM_PKTS; /* 需要丢弃的包数 */
-                while (drop--) { /* 丢弃最旧包 */
-                    if (!ring_pop(out)) break; /* 队列已空则停止 */
-                    s_stats.missed++; /* 计入缺包 (这些包不会被播出) */
+                uint32_t drop = n - (uint32_t)RING_TRIM_PKTS; /* 需要丢弃的总包数 */
+                if (drop > 2) drop = 2; /* 单次最多丢 2 帧 (=2ms), 多轮收敛, 听感更平滑 */
+                bool trimmed_some = false;
+                while (drop--) {
+                    if (!ring_pop(out)) break;
+                    s_stats.trimmed++;
+                    trimmed_some = true;
                 }
-                s_fade_in_left = CONCEAL_FADE_IN_FRAMES; /* 时间轴跳变: 下一帧淡入 */
+                if (trimmed_some) s_fade_in_left = CONCEAL_FADE_IN_FRAMES; /* 时间轴微跳变: 下一帧淡入 */
             }
         }
 
@@ -1444,7 +1623,7 @@ static void i2s_task(void *arg) /* I2S 播放任务: 从环形缓冲取包写 I2
         if (late_ms < -500) { /* 时基跳变: sender 重启/换曲/大段跳包后 ts 起点变化 → 重锚定 */
             s_stats.late_jump++; /* 统计: 时基跳变次数 (发端 ts 基准突变) */
             if (use_wall) {
-                s_dbg_abs_off_ms += -late_ms; /* 绝对模式: 一次性抵消跳变 */
+                s_dbg_abs_off_ms += ABS_OFF_TARGET_MS - late_ms; /* 绝对模式: 一次性抵消跳变并落到目标 late */
             } else {
                 anchor_ts = ts;
                 anchor_us = esp_timer_get_time();
@@ -1453,6 +1632,8 @@ static void i2s_task(void *arg) /* I2S 播放任务: 从环形缓冲取包写 I2
                      (unsigned long)ts, (long)late_ms, use_wall ? "wall" : "anchor");
             continue;
         }
+
+        if (use_wall) abs_off_track(late_ms); /* 墙钟模式: 闭环收敛 abs_off, 消除时钟跳变留下的偏置 */
 
         if (late_ms > LATE_DROP_MS) { /* 落后超过缓冲垫: 丢掉这个包, 不能把延迟永久推后 */
             s_stats.missed++;
@@ -1481,7 +1662,7 @@ static void i2s_task(void *arg) /* I2S 播放任务: 从环形缓冲取包写 I2
                     uint32_t nts = *(uint32_t *)out;
                     if (nts != 0) {
                         if (use_wall) {
-                            s_dbg_abs_off_ms -= late_ms; /* 绝对模式: 把累积偏差一次性抵消 */
+                            s_dbg_abs_off_ms += ABS_OFF_TARGET_MS - late_ms; /* 绝对模式: 把累积偏差一次性抵消到目标 late */
                         } else {
                             anchor_ts = nts;         /* 本地模式: 直接重锚定 */
                             anchor_us = esp_timer_get_time();
@@ -1875,14 +2056,26 @@ void app_main(void) /* 程序入口: 加载配置, 无配置则进 BLE 配网, �
     xTaskCreatePinnedToCore(stat_task,    "stat", 2048, NULL, 1, &s_h_stat, 0); /* 统计打印任务 (核0, 优先级1) */
     xTaskCreatePinnedToCore(discovery_task,"disc", 3072, NULL, 1, &s_h_disc, 0); /* 发现广播任务 (核0, 优先级1) */
 
-    /* BLE 常驻: 工作模式下同样开启配网服务, 手机可随时连接修改配置;
-     * 写入新配置后保存 NVS 并自动重启生效 (与配网模式同一流程);
-     * BLE 为 2.4GHz, 音频走 5GHz WiFi, 射频无冲突 */
-    /* 广播名按 ID+声道拼后缀: "7CH-RECEIVER-<id>-L"; id=0 也显示 (便于确认配网下发的 ID);
-     * full(TDM 8ch) 模式无单声道概念, 广播名为 "7CH-RECEIVER-<id>" */
+    /* BLE 常驻 + RF 隔离开关 (诊断):
+     *   BLE_IN_WORK_MODE = 1: 启动 NimBLE 生命周期, 否则任何 ble_provision_* 调用都会空指针崩溃.
+     *   BLE_ADV_IN_WORK_MODE = 0: 启动后立即停掉广播 (只停 beacon, 不拆 NimBLE 栈).
+     *                            目的: 隔离"BLE 广播与 WiFi 射频抢占"对 5GHz 收包抖动的影响. */
+#define BLE_IN_WORK_MODE 1 /* 必须 1, 否则 ble_provision_set_ip() 会在 IP 事件里 crash */
+#define BLE_ADV_IN_WORK_MODE 0 /* 诊断: 关掉 BLE 广播看 5GHz 收包抖动是否消失 */
+
+    /* BLE 生命周期: 必须常驻, 因为 WiFi 拿到 IP 时还会调用 ble_provision_set_ip() 更新广播里的 IP.
+     * 只停广播 (ble_gap_adv_stop) 就足够隔离射频, 不影响 NimBLE host 栈的其他 API 调用. */
     ble_provision_set_device_id(s_cfg.device_id); /* 先设 ID (决定广播名是否带编号) */
     ble_provision_set_slot(s_full ? -1 : (int)s_slot_index); /* 再设声道后缀 (决定广播名声道部分) */
     ble_provision_start(); /* 启动 BLE 配网服务 (与 WiFi 共存, 非阻塞) */
+
+#if !BLE_ADV_IN_WORK_MODE /* 诊断: 启动后立即停掉 BLE 广播, 隔离射频共存 */
+    {
+        extern int ble_gap_adv_stop(void); /* NimBLE GAP API */
+        int rc = ble_gap_adv_stop(); /* 停广播 (beacon/scan response), NimBLE 栈保持运行 */
+        ESP_LOGW(TAG, "BLE adv STOPPED for RF A/B test (rc=%d)", rc); /* 日志: 明确当前为诊断配置 */
+    }
+#endif
 
     /* WiFi OTA: 启动 HTTP 升级服务 (端口 8080), 浏览器上传 build/RECEIVER_HIFI.bin 即可升级;
      * 需要双 app 分区表 (partitions.csv, 8MB flash), 无 OTA 分区时服务仍启动但上传会报错 */
